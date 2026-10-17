@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test:hook": "node scripts/sign-webhook.mjs"
   },
   "dependencies": {
     "@arkiv-network/sdk": "0.8.1",

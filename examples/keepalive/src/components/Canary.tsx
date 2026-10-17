@@ -1,121 +1,160 @@
 'use client'
 
-import { useEffect, useState } from 'react'
-import type { BlockClock } from 'arkiv-triggers'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { Hex } from 'viem'
 import {
   APP,
-  BLOCK_SECONDS,
   EXPLORER,
-  PERIODS,
   checkInCanary,
   connectWallet,
   createCanary,
+  createSessionKey,
+  forgetSessionKey,
+  friendly,
   fmtBlock,
-  fmtBlockDate,
-  fmtLeft,
-  messageOf,
-  periodById,
+  glmBalance,
+  ownerFromInjected,
+  ownerFromSession,
+  readSessionKey,
   readTriggers,
+  retireCanary,
   shortKey,
   toRow,
   type CanaryRow,
-  type Eth,
+  type Owner,
+  type Period,
 } from '@/lib/arkiv'
+import { useBlockClock } from '@/lib/useBlockClock'
+import { CanaryDetail } from './CanaryDetail'
+import { CanaryList } from './CanaryList'
+import { NewCanaryForm } from './NewCanaryForm'
+import { Notice, StatusMark, type LiveState } from './ui'
+import { WalletPanel } from './WalletPanel'
 
-const STATE_NOTE: Record<CanaryRow['state'], string> = {
-  ALIVE: 'checked in, rule armed',
-  LAPSED: 'canary gone, worker has not fired yet',
-  DEAD: 'lapsed, rule fired publicly',
-  FAILED: 'lapsed, every fire attempt failed',
+const noopSubscribe = () => () => {}
+/** False on the server and during hydration, true after mount: keeps the first client frame equal to the server's. */
+function useMounted() {
+  return useSyncExternalStore(noopSubscribe, () => true, () => false)
+}
+
+const STATE_ORDER: Record<CanaryRow['state'], number> = { ALIVE: 0, LAPSED: 1, FAILED: 2, DEAD: 3 }
+
+function sortRows(rows: CanaryRow[]): CanaryRow[] {
+  return [...rows].sort((a, b) => {
+    const s = STATE_ORDER[a.state] - STATE_ORDER[b.state]
+    if (s !== 0) return s
+    if (a.state === 'ALIVE' && a.deadline && b.deadline) return Number(BigInt(a.deadline) - BigInt(b.deadline))
+    return a.key.localeCompare(b.key)
+  })
 }
 
 export default function Canary() {
-  const [eth, setEth] = useState<Eth>()
-  const [address, setAddress] = useState<Hex>()
-  const [clock, setClock] = useState<BlockClock>()
-  const [ticks, setTicks] = useState(0)
-  const [rows, setRows] = useState<CanaryRow[]>([])
-  const [live, setLive] = useState<'live' | 'reconnecting' | 'off'>('off')
+  const { block, blockSeconds, clock, failed: clockFailed } = useBlockClock()
+
+  const mounted = useMounted()
+  // A session wallet found in this browser is restored when the state is created (the storage read returns
+  // nothing on the server). Wallet-dependent UI waits for `mounted`, so the first frame matches the server's.
+  const [owner, setOwner] = useState<Owner | undefined>(() => {
+    const pk = readSessionKey()
+    return pk ? ownerFromSession(pk) : undefined
+  })
+  const shown = mounted ? owner : undefined
+  const [rows, setRows] = useState<{ owner: string; items: CanaryRow[] }>()
+  const [balance, setBalance] = useState<{ owner: string; value?: string; error?: string }>()
+  const [live, setLive] = useState<LiveState>('off')
   const [reload, setReload] = useState(0)
   const [selected, setSelected] = useState<string>()
   const [busy, setBusy] = useState<string>()
   const [error, setError] = useState<string>()
   const [notice, setNotice] = useState<string>()
-
-  const [statement, setStatement] = useState('')
-  const [periodId, setPeriodId] = useState('3m')
-  const [action, setAction] = useState<'receipt' | 'webhook'>('receipt')
-  const [url, setUrl] = useState('')
   const [checkPeriodId, setCheckPeriodId] = useState('3m')
 
-  // Block clock: sync from the chain, then +1 every 2 s locally; re-sync every 30 s.
+  // Balance of the signing address (refreshed after every action).
   useEffect(() => {
-    let alive = true
-    const sync = async () => {
-      try {
-        const c = await readTriggers().clock()
-        if (alive) {
-          setClock(c)
-          setTicks(0)
-        }
-      } catch {
-        /* keep the last estimate */
-      }
-    }
-    void sync()
-    const tick = setInterval(() => setTicks((n) => n + 1), BLOCK_SECONDS * 1000)
-    const resync = setInterval(sync, 30_000)
-    return () => {
-      alive = false
-      clearInterval(tick)
-      clearInterval(resync)
-    }
-  }, [])
-
-  // Owner's canaries: one snapshot, then live refreshes from the WebSocket.
-  useEffect(() => {
-    if (!address) return
+    if (!owner) return
     let cancelled = false
+    const addr = owner.address
+    glmBalance(addr).then(
+      (value) => !cancelled && setBalance({ owner: addr, value }),
+      (e) => !cancelled && setBalance({ owner: addr, error: friendly(e) }),
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [owner, reload])
+
+  // The owner's canaries: one snapshot, then live updates from the WebSocket, plus a 30 s safety refresh.
+  useEffect(() => {
+    if (!owner) return
+    let cancelled = false
+    const addr = owner.address
     const t = readTriggers()
     const refresh = () =>
       t
-        .listRules({ creator: address, app: APP })
+        .listRules({ creator: addr, app: APP })
         .then((list) => {
-          if (!cancelled) setRows(list.map(toRow))
+          if (!cancelled) setRows({ owner: addr, items: list.map(toRow) })
         })
         .catch((e) => {
-          if (!cancelled) setError(messageOf(e))
+          if (!cancelled) setError(friendly(e))
         })
     void refresh()
     const stop = t.watch({
-      creator: address,
+      creator: addr,
       onReceipt: () => void refresh(),
       onRule: () => void refresh(),
-      onStatus: (s) => setLive(s),
+      onStatus: setLive,
       onError: () => setLive('reconnecting'),
       minIntervalMs: 8000,
     })
+    const poll = setInterval(() => void refresh(), 30_000)
     return () => {
       cancelled = true
+      clearInterval(poll)
       stop()
     }
-  }, [address, reload])
+  }, [owner, reload])
 
-  const est = clock ? clock.block + BigInt(ticks) : undefined
-  const blockSeconds = clock?.blockSeconds ?? BLOCK_SECONDS
-  const alive = rows.filter((r) => r.state === 'ALIVE').sort((a, b) => Number(BigInt(a.deadline!) - BigInt(b.deadline!)))
-  const hero = rows.find((r) => r.key === selected) ?? alive[0] ?? rows[0]
+  const items = shown && rows?.owner === shown.address ? sortRows(rows.items) : undefined
+  const balanceNow = shown && balance?.owner === shown.address ? balance : undefined
+  const selectedRow = items?.find((r) => r.key === selected) ?? items?.find((r) => r.state === 'ALIVE') ?? items?.[0]
+  const noGas = balanceNow?.value === '0'
 
-  async function connect() {
+  async function connectMetaMask() {
+    setBusy('CONNECTING')
     setError(undefined)
+    setNotice(undefined)
     try {
       const c = await connectWallet()
-      setEth(c.eth)
-      setAddress(c.address)
+      setOwner(ownerFromInjected(c.eth, c.address))
     } catch (e) {
-      setError(messageOf(e))
+      setError(friendly(e))
+    } finally {
+      setBusy(undefined)
     }
+  }
+
+  function useSession() {
+    setError(undefined)
+    setNotice(undefined)
+    try {
+      setOwner(ownerFromSession(readSessionKey() ?? createSessionKey()))
+    } catch (e) {
+      setError(friendly(e))
+    }
+  }
+
+  function disconnect() {
+    setOwner(undefined)
+    setSelected(undefined)
+    setNotice('Disconnected from this page. MetaMask still holds the account; nothing was changed on Arkiv.')
+  }
+
+  function forget() {
+    forgetSessionKey()
+    setOwner(undefined)
+    setSelected(undefined)
+    setNotice('Session key removed from this browser. Its address and any GLM in it still exist on Arkiv.')
   }
 
   async function run(label: string, job: () => Promise<string>) {
@@ -125,229 +164,114 @@ export default function Canary() {
     try {
       setNotice(await job())
     } catch (e) {
-      setError(messageOf(e))
+      setError(friendly(e))
     } finally {
       setBusy(undefined)
       setReload((n) => n + 1)
     }
   }
 
-  function create() {
-    if (!eth || !address) return
-    const s = statement.trim()
-    if (!s) return setError('Write the public statement first.')
-    if (action === 'webhook' && !url.trim()) return setError('A webhook needs an https URL, or choose RECEIPT.')
-    run('CREATING CANARY', async () => {
-      const r = await createCanary(eth, address, {
-        statement: s,
-        period: periodById(periodId),
-        action,
-        url: url.trim() || undefined,
-      })
+  function create(input: { statement: string; period: Period; action: 'receipt' | 'webhook'; url?: string }) {
+    if (!owner) return
+    void run('CREATING CANARY', async () => {
+      const r = await createCanary(owner, input)
       setSelected(r.rule)
-      setStatement('')
-      return `canary ${r.target} armed by rule ${r.rule}${r.warnings.length ? ` · ${r.warnings.join(' ')}` : ''}`
+      const warn = r.warnings.length ? ` ${r.warnings.join(' ')}` : ''
+      return `Canary created. It lapses in ${input.period.label.toLowerCase()} unless you check in. Rule ${shortKey(r.rule)}.${warn}`
     })
   }
 
-  function checkIn(row: CanaryRow) {
-    if (!eth || !address) return
-    run('CHECKING IN', async () => {
-      const tx = await checkInCanary(eth, address, row.target as Hex, periodById(checkPeriodId))
-      return `checked in for ${periodById(checkPeriodId).label}; expiry reset from now · tx ${tx}`
+  function checkIn(row: CanaryRow, period: Period) {
+    if (!owner) return
+    void run('CHECKING IN', async () => {
+      const r = await checkInCanary(owner, { target: row.target as Hex, rule: row.key as Hex, period })
+      return `Checked in for ${period.label.toLowerCase()}. The canary's expiry was reset${
+        r.ruleExtended ? ', and its rule was extended to match' : ''
+      }. Transaction ${shortKey(r.txHash)}.`
     })
   }
 
-  const heroRemaining =
-    hero?.state === 'ALIVE' && est !== undefined ? Number(BigInt(hero.deadline!) - est) : undefined
+  function retire(row: CanaryRow) {
+    if (!owner) return
+    void run('RETIRING', async () => {
+      const tx = await retireCanary(owner, {
+        rule: row.key as Hex,
+        target: row.state === 'ALIVE' ? (row.target as Hex) : undefined,
+      })
+      setSelected(undefined)
+      return `Retired publicly. The rule can no longer fire. Transaction ${shortKey(tx)}.`
+    })
+  }
+
+  const feedText = !shown ? 'OFFLINE' : undefined
 
   return (
     <>
-      <section className="box">
-        <div className="row-between">
-          <div>
-            <div className="label">Block</div>
-            <div className="mono-num">{est !== undefined ? fmtBlock(est) : '---'}</div>
-          </div>
-          <div className="right">
-            <div className="label">Feed</div>
-            <div>{address ? live.toUpperCase() : 'NOT CONNECTED'}</div>
+      <section className="status-bar box" aria-label="Network status">
+        <div>
+          <div className="label">Block</div>
+          <div className="mono-num big-num" aria-live="off">
+            {block !== undefined ? fmtBlock(block) : clockFailed ? 'unreachable' : '...'}
           </div>
         </div>
-        <div className="divider">
-          <span>00 · WALLET</span>
+        <div className="right">
+          <div className="label">Live</div>
+          {feedText ? <span className="mono-num">{feedText}</span> : <StatusMark status={live} />}
+          {clock && <div className="mute small">Arkiv Tiramisu</div>}
         </div>
-        {address ? (
-          <div className="mono-num break">{address}</div>
-        ) : (
-          <button className="btn primary" onClick={connect} disabled={!!busy}>
-            Connect wallet
-          </button>
-        )}
       </section>
 
-      {address && (
-        <section className="box">
-          <div className="divider">
-            <span>01 · NEW CANARY</span>
-          </div>
-          <p className="mute">
-            A canary is a public statement plus a deadline. Check in before the deadline and it stays alive. If
-            you stop checking in, the rule fires and writes a public receipt that anyone can verify. Everything
-            here is public: do not write anything you need to keep secret.
-          </p>
-          <label className="label" htmlFor="statement">
-            Public statement
-          </label>
-          <textarea
-            id="statement"
-            className="input"
-            rows={3}
-            maxLength={400}
-            placeholder="As of today we have received no secret orders."
-            value={statement}
-            onChange={(e) => setStatement(e.target.value)}
-          />
-          <div className="label top-gap">Check-in period (lapses if not renewed)</div>
-          <Seg options={PERIODS.map((p) => ({ id: p.id, label: p.label }))} value={periodId} onChange={setPeriodId} />
-          <div className="label top-gap">When it lapses</div>
-          <Seg
-            options={[
-              { id: 'receipt', label: 'RECEIPT (PUBLIC)' },
-              { id: 'webhook', label: 'WEBHOOK' },
-            ]}
-            value={action}
-            onChange={(v) => setAction(v as 'receipt' | 'webhook')}
-          />
-          {action === 'webhook' && (
-            <input
-              className="input top-gap"
-              placeholder="https://your-status-page.example/hook"
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              aria-label="Webhook URL"
-            />
-          )}
-          <p className="mute small">
-            The receipt is the public signal: a signed entity on Arkiv that any worker writes when the canary
-            lapses. A webhook is an extra alert to a URL of your choice; it must be https and public.
-          </p>
-          <button className="btn primary top-gap" onClick={create} disabled={!!busy}>
-            {busy === 'CREATING CANARY' ? 'Creating...' : 'Create canary'}
-          </button>
-        </section>
+      {clockFailed && (
+        <div className="top-gap">
+          <Notice tone="info">The block clock cannot be reached right now. Times below may be stale; retrying.</Notice>
+        </div>
       )}
 
-      {address && hero && (
-        <section className="box">
-          <div className="divider">
-            <span>02 · TIME LEFT</span>
-          </div>
-          <div className="label">{hero.statement || 'Untitled canary'}</div>
-          {hero.state === 'ALIVE' && heroRemaining !== undefined ? (
-            <>
-              <div className="big">{fmtLeft(heroRemaining * blockSeconds)}</div>
-              <div className="mute">
-                {Math.max(heroRemaining, 0)} blocks until it lapses at block {fmtBlock(hero.deadline!)}
-              </div>
-              <div className="top-gap">
-                <div className="label">Check in for</div>
-                <Seg
-                  options={PERIODS.map((p) => ({ id: p.id, label: p.label }))}
-                  value={checkPeriodId}
-                  onChange={setCheckPeriodId}
-                />
-                <button className="btn primary top-gap" onClick={() => checkIn(hero)} disabled={!!busy}>
-                  {busy === 'CHECKING IN' ? 'Checking in...' : 'Check in'}
-                </button>
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="big">{hero.state}</div>
-              <div className="mute">{STATE_NOTE[hero.state]}</div>
-            </>
-          )}
-          <div className="mute small top-gap">Canary {shortKey(hero.target)}</div>
-        </section>
+      <WalletPanel
+        owner={shown}
+        balance={balanceNow?.value}
+        balanceError={balanceNow?.error}
+        busy={!!busy}
+        onMetaMask={connectMetaMask}
+        onSession={useSession}
+        onDisconnect={disconnect}
+        onForget={forget}
+      />
+
+      <NewCanaryForm signedIn={!!shown} noGas={noGas} busy={!!busy} onCreate={create} />
+
+      {shown && selectedRow && (
+        <CanaryDetail
+          row={selectedRow}
+          owner={shown}
+          block={block}
+          blockSeconds={blockSeconds}
+          live={live}
+          busy={busy}
+          checkPeriodId={checkPeriodId}
+          onCheckPeriod={setCheckPeriodId}
+          onCheckIn={checkIn}
+          onRetire={retire}
+        />
       )}
 
-      {address && (
-        <section className="box">
-          <div className="divider">
-            <span>03 · CANARIES</span>
-          </div>
-          {rows.length === 0 && <p className="mute">No canaries yet. Create one above.</p>}
-          {rows.map((r) => (
-            <button
-              key={r.key}
-              className={`list-row ${hero?.key === r.key ? 'sel' : ''}`}
-              onClick={() => setSelected(r.key)}
-              aria-pressed={hero?.key === r.key}
-            >
-              <span className="state">{r.state}</span>
-              <span className="grow">
-                <span className="block-line">{r.statement || 'Untitled canary'}</span>
-                <span className="mute small">
-                  rule {shortKey(r.key)} · canary {shortKey(r.target)}
-                </span>
-              </span>
-              <span className="right small">
-                {r.deadline && <span className="block-line">lapses {fmtBlock(r.deadline)}</span>}
-                {r.state === 'DEAD' && r.firedAt && (
-                  <>
-                    <span className="block-line">fired {fmtBlock(r.firedAt)}</span>
-                    {clock && <span className="block-line">{fmtBlockDate(r.firedAt, clock)}</span>}
-                    {r.worker && (
-                      <a
-                        href={`${EXPLORER}/address/${r.worker}`}
-                        target="_blank"
-                        rel="noreferrer noopener"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        worker {shortKey(r.worker)} ↗
-                      </a>
-                    )}
-                  </>
-                )}
-              </span>
-            </button>
-          ))}
-        </section>
-      )}
+      <CanaryList rows={items} selectedKey={selectedRow?.key} onSelect={setSelected} hasWallet={!!shown} />
 
       {(error || notice || busy) && (
-        <section className="box" aria-live="polite">
-          {busy && <div className="label">{busy}...</div>}
-          {error && <div className="err">{error}</div>}
-          {notice && <div className="break small">{notice}</div>}
+        <section className="top-gap" aria-live="polite">
+          {busy && <div className="label" role="status">{busy.toLowerCase()}...</div>}
+          {error && <Notice tone="error">{error}</Notice>}
+          {notice && <Notice tone="info">{notice}</Notice>}
         </section>
       )}
-    </>
-  )
-}
 
-function Seg({
-  options,
-  value,
-  onChange,
-}: {
-  options: { id: string; label: string }[]
-  value: string
-  onChange: (id: string) => void
-}) {
-  return (
-    <div className="seg" role="group">
-      {options.map((o) => (
-        <button
-          key={o.id}
-          className={`btn ${value === o.id ? 'primary' : ''}`}
-          onClick={() => onChange(o.id)}
-          aria-pressed={value === o.id}
-        >
-          {o.label}
-        </button>
-      ))}
-    </div>
+      <p className="mute small top-gap">
+        Transactions are public on the{' '}
+        <a href={EXPLORER} target="_blank" rel="noreferrer noopener">
+          Tiramisu explorer
+        </a>
+        .
+      </p>
+    </>
   )
 }

@@ -1,8 +1,7 @@
+import type { AuditTrail, BlockClock } from "arkiv-triggers";
 import type { Hex } from "viem";
-import type { Triggers } from "./arkiv";
-import { describeRule, resultText, short, timeOf, toneFor, type Clock, type Tone } from "./format";
-
-export type AuditTrail = NonNullable<Awaited<ReturnType<Triggers["getRule"]>>>;
+import { describeRule, resultText, short, timeOf, toneFor, type Tone } from "./format";
+import { toReceiptView, type ReceiptView } from "./receipts";
 
 export type AuditEvent = {
   block: string;
@@ -11,6 +10,8 @@ export type AuditEvent = {
   worker?: string;
   detail: string;
   tone: Tone;
+  /** Set for "fired" events, so the screen can open the receipt. */
+  receipt?: ReceiptView;
 };
 
 export type AuditView = {
@@ -30,7 +31,7 @@ export type AuditView = {
 };
 
 /** Builds the audit view from a getRule() result. Pure: no network, no React. */
-export function buildAudit(trail: AuditTrail, key: string, clock: Clock): AuditView {
+export function buildAudit(trail: AuditTrail, key: string, clock: BlockClock): AuditView {
   const r = trail.rule;
 
   const events: (AuditEvent & { at: bigint })[] = [
@@ -63,9 +64,10 @@ export function buildAudit(trail: AuditTrail, key: string, clock: Clock): AuditV
       worker: rc.worker,
       detail: `${rc.status.toUpperCase()} · ${resultText(rc.result)}`,
       tone: toneFor(rc.status),
+      receipt: toReceiptView(rc),
     });
   }
-  events.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+  events.sort((a, b) => (a.at === b.at ? 0 : a.at < b.at ? -1 : 1));
 
   const workers = [
     ...new Set([...trail.claims.map((c) => c.worker), ...trail.receipts.map((rc) => rc.worker)]),

@@ -128,3 +128,13 @@
     @apply font-sans;
   }
 }
+/* Visible focus for plain links and custom buttons (shadcn components already set their own rings). */
+@layer base {
+  a:focus-visible,
+  [role="button"]:focus-visible,
+  summary:focus-visible {
+    outline: none;
+    border-radius: 2px;
+    box-shadow: 0 0 0 3px color-mix(in oklab, var(--ring) 50%, transparent);
+  }
+}

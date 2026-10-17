@@ -11,9 +11,13 @@ import {
   type Triggers,
   type WorkerInfo,
 } from "arkiv-triggers";
-import { custom, http, type Hex } from "viem";
+import { custom, fallback, http, type Hex } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
 export const APP = "private-pager";
+/** The Arkiv RPC the browser reads from first. The /api/arkiv relay is the fallback. */
+export const DIRECT_RPC = DEFAULT_RPC_URL;
+export const FAUCET_URL = "https://hub.arkiv.network/faucet";
 export const BOT_URL = "https://t.me/arku678_bot";
 export const BLOCK_SECONDS = 2;
 const CHAIN_ID_HEX = "0x7614d1";
@@ -30,7 +34,7 @@ declare global {
 }
 
 export type Wallet = ReturnType<typeof createWalletClient>;
-export type Session = { address: Hex; wallet: Wallet; triggers: Triggers };
+export type Session = { kind: "metamask" | "session"; address: Hex; wallet: Wallet; triggers: Triggers };
 export type SavedTelegram = { sealed: string; last4: string; worker: Hex };
 export type Clock = BlockClock & { fetchedAt: number };
 
@@ -48,9 +52,18 @@ export const EARLY = [
 
 let reader: ReturnType<typeof createPublicClient> | undefined;
 
-/** Read-only client on the anonymous RPC quota. Created on first use, in the browser only. */
+/**
+ * Read-only client. Reads go straight to Arkiv; only when Arkiv rate-limits this browser does the
+ * request go through the server relay. Created on first use, in the browser only.
+ */
 export function readClient() {
-  reader ??= createPublicClient({ chain: tiramisu, transport: http(DEFAULT_RPC_URL, { retryCount: 0 }) });
+  if (!reader) {
+    const relay = `${window.location.origin}/api/arkiv`;
+    reader = createPublicClient({
+      chain: tiramisu,
+      transport: fallback([http(DIRECT_RPC, { retryCount: 0 }), http(relay, { retryCount: 0 })], { retryCount: 0 }),
+    });
+  }
   return reader;
 }
 
@@ -59,9 +72,6 @@ export function readTriggers() {
   return createTriggers({ publicClient: readClient(), app: APP });
 }
 
-export function errorText(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
 
 /** Asks MetaMask for an account, switches to Arkiv Tiramisu (adding it if needed), and builds the wallet. */
 export async function connectWallet(): Promise<Session> {
@@ -91,7 +101,55 @@ export async function connectWallet(): Promise<Session> {
     transport: custom(eth as unknown as Parameters<typeof custom>[0]),
     account: address,
   });
-  return { address, wallet, triggers: createTriggers({ wallet, publicClient: readClient(), app: APP }) };
+  return { kind: "metamask", address, wallet, triggers: createTriggers({ wallet, publicClient: readClient(), app: APP }) };
+}
+
+// ---- Session wallet -------------------------------------------------------------------------------
+// A throwaway testnet key made in this browser. It is kept in localStorage so the wallet survives a
+// reload. TESTNET ONLY: anything in localStorage is readable by any script on this origin, so never
+// fund it with real value.
+
+const SESSION_KEY = "private-pager.session-key.v1";
+
+export function loadSessionKey(): Hex | undefined {
+  try {
+    const raw = window.localStorage.getItem(SESSION_KEY);
+    return raw && /^0x[0-9a-fA-F]{64}$/.test(raw) ? (raw as Hex) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Returns the stored key, or makes one. `persisted` is false when storage is blocked. */
+export function getOrCreateSessionKey(): { key: Hex; persisted: boolean } {
+  const existing = loadSessionKey();
+  if (existing) return { key: existing, persisted: true };
+  const key = generatePrivateKey();
+  try {
+    window.localStorage.setItem(SESSION_KEY, key);
+    return { key, persisted: true };
+  } catch {
+    return { key, persisted: false };
+  }
+}
+
+export function forgetSessionKey() {
+  try {
+    window.localStorage.removeItem(SESSION_KEY);
+  } catch {
+    // Nothing stored, nothing to forget.
+  }
+}
+
+export function connectSessionWallet(): Session {
+  const account = privateKeyToAccount(getOrCreateSessionKey().key);
+  const wallet = createWalletClient({ chain: tiramisu, transport: http(DIRECT_RPC, { retryCount: 0 }), account });
+  return {
+    kind: "session",
+    address: account.address,
+    wallet,
+    triggers: createTriggers({ wallet, publicClient: readClient(), app: APP }),
+  };
 }
 
 /** Online workers that can send Telegram messages. Only these can open a sealed chat code. */
@@ -117,8 +175,49 @@ export function sealChat(code: string, worker: WorkerInfo): SavedTelegram {
 
 // Local storage holds only per-browser conveniences: the sealed chat, its last 4 digits, and the
 // labels the user gives their reminders. Every access is guarded: private windows can block it.
-const TG_KEY = "private-pager.telegram.v1";
-const LABEL_KEY = "private-pager.labels.v1";
+export const TG_KEY = "private-pager.telegram.v1";
+export const LABEL_KEY = "private-pager.labels.v1";
+
+// Components read storage with useSyncExternalStore, so they re-render on change without an effect.
+const storageListeners = new Set<() => void>();
+
+export function subscribeStorage(callback: () => void) {
+  storageListeners.add(callback);
+  window.addEventListener("storage", callback);
+  return () => {
+    storageListeners.delete(callback);
+    window.removeEventListener("storage", callback);
+  };
+}
+
+function notifyStorage() {
+  storageListeners.forEach((cb) => cb());
+}
+
+/** The raw stored string: a stable value, so it is safe as a snapshot. */
+export function readRaw(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function parseTelegram(raw: string | null): SavedTelegram | undefined {
+  try {
+    return raw ? (JSON.parse(raw) as SavedTelegram) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function parseLabels(raw: string | null): Record<string, string> {
+  try {
+    return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
 
 function readJson<T>(key: string, fallback: T): T {
   try {
@@ -135,6 +234,7 @@ function writeJson(key: string, value: unknown) {
   } catch {
     // Storage is blocked: the app still works for this session.
   }
+  notifyStorage();
 }
 
 export const loadTelegram = () => readJson<SavedTelegram | undefined>(TG_KEY, undefined);
@@ -145,10 +245,16 @@ export function clearTelegram() {
   } catch {
     // Nothing to clear.
   }
+  notifyStorage();
 }
 export const loadLabels = () => readJson<Record<string, string>>(LABEL_KEY, {});
 export const saveLabel = (ruleKey: string, label: string) =>
   writeJson(LABEL_KEY, { ...loadLabels(), [ruleKey]: label });
+
+/** The date a block is expected at, from one clock read taken at `clock.fetchedAt`. */
+export function blockDate(clock: Clock, block: bigint): Date {
+  return new Date(clock.fetchedAt + Number(block - clock.block) * BLOCK_SECONDS * 1000);
+}
 
 /** The block the chain is at now, estimated from one clock read and the time since. */
 export function currentBlock(clock: Clock, now: number): bigint {

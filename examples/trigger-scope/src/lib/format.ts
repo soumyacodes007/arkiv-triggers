@@ -1,11 +1,11 @@
-import { toDate, type Rule } from "arkiv-triggers";
-import { EXPLORER } from "./arkiv";
+import { toDate, type BlockClock, type Rule } from "arkiv-triggers";
+import { EXPLORER } from "./constants";
 
 export const RULE_KEY_RE = /^0x[0-9a-fA-F]{64}$/;
 export const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 
-/** The block clock from t.clock(). Mirrors the SDK's BlockClock type. */
-export type Clock = { block: bigint; timeMs: number; blockSeconds?: number };
+/** The block clock from t.clock(). */
+export type Clock = BlockClock;
 
 export type Tone = "ok" | "warn" | "bad" | "dim";
 
@@ -17,19 +17,11 @@ export function explorerAddress(addr: string): string {
   return `${EXPLORER}/address/${addr}`;
 }
 
-/** Turns an SDK or network error into one plain line for the screen. */
-export function classifyError(e: unknown): string {
-  const msg = e instanceof Error ? e.message : String(e);
-  if (/429|rate.?limit|too many requests|quota/i.test(msg)) {
-    return "RATE LIMITED by Arkiv's anonymous quota. Reads resume automatically; wait a minute and try again.";
-  }
-  if (/timed? ?out|timeout/i.test(msg)) {
-    return "TIMEOUT: Arkiv did not answer in time. Try again in a moment.";
-  }
-  return `ERROR: ${msg.slice(0, 160)}`;
+export function toneClass(tone: Tone): string {
+  return tone === "ok" ? "" : tone;
 }
 
-/** Block to local time string. Without a clock, falls back to the raw block number. */
+/** A block as local time. Without a clock it shows the block number; block 0 means "not set". */
 export function timeOf(block: bigint, clock?: Clock, withDate = false): string {
   if (block === BigInt(0)) return "-";
   if (!clock) return `block ${block}`;

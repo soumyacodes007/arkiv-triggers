@@ -12,8 +12,17 @@ read receipts; the open network of Triggers workers fires the rules, so none of 
 | Secure | [cron-hooks](cron-hooks) | Scheduled webhooks without a cron server, and a receiver that verifies the worker's signature against an allowlist and drops replays | shadcn/ui |
 
 Each app's README says how to run it (`npm install`, then `npm run dev`). They need Node 22; the apps that
-write need a browser wallet with a little test GLM from the [faucet](https://hub.arkiv.network/faucet) and
-a Triggers worker online. All four pass `tsc --noEmit` and `next build`; they have not been run against
-the live network in a browser.
+write need a wallet (MetaMask, or a testnet session wallet kept in the browser) with a little test GLM from
+the [faucet](https://hub.arkiv.network/faucet), and a Triggers worker online.
+
+Shared by all four:
+- **Reads straight from Arkiv** in the browser, with an optional read-only relay (`/api/arkiv`) that adds an
+  access key on the server (`ARKIV_ACCESS_KEY`, never a `NEXT_PUBLIC_` variable) for when a browser is
+  rate-limited. The relay refuses anything but read methods.
+- **Live updates** over one WebSocket with the SDK's `watch()`, and a live/reconnecting indicator.
+- Loading, empty and error states in plain language, phone layouts, and keyboard and screen-reader support.
+
+All four pass `tsc --noEmit`, `eslint` and `next build`. They have not been run against the live network in
+a browser yet.
 
 [SDK-NOTES.md](SDK-NOTES.md) is the short API reference they were built from.

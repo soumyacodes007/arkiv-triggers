@@ -1,9 +1,10 @@
 "use client"
 
-import { useEffect, useMemo, useState } from "react"
-import { toast } from "sonner"
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react"
 import type { WorkerInfo } from "arkiv-triggers"
-import { Check, Copy, ShieldCheck } from "lucide-react"
+import { ShieldCheck } from "lucide-react"
+import { CopyButton } from "@/components/copy-button"
+import { Skeleton } from "@/components/ui/skeleton"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -132,7 +133,7 @@ function WorkerList() {
   }, [])
 
   if (error) return <p className="text-sm text-destructive">Could not list workers: {error}</p>
-  if (!workers) return <p className="text-sm text-muted-foreground">Looking up workers on Arkiv...</p>
+  if (!workers) return <div className="grid gap-2" aria-busy="true"><Skeleton className="h-10 w-full" /><Skeleton className="h-10 w-full" /></div>
   if (workers.length === 0) return <p className="text-sm text-muted-foreground">No workers have announced themselves yet.</p>
 
   const online = workers.filter((w) => w.online)
@@ -162,36 +163,14 @@ function WorkerList() {
   )
 }
 
-function CopyButton({ value, label, className }: { value: string; label: string; className?: string }) {
-  const [done, setDone] = useState(false)
-  return (
-    <Button
-      type="button"
-      variant="outline"
-      size="sm"
-      className={className}
-      aria-label={label}
-      onClick={async () => {
-        try {
-          await navigator.clipboard.writeText(value)
-          setDone(true)
-          setTimeout(() => setDone(false), 1500)
-        } catch {
-          toast.error("Could not copy. Select the text and copy it by hand.")
-        }
-      }}
-    >
-      {done ? <Check /> : <Copy />} {done ? "Copied" : label}
-    </Button>
-  )
-}
-
 /** Where a job should point. Set in an effect so server and client render the same HTML. */
 function ReceiverGuide() {
-  const [endpoint, setEndpoint] = useState("/api/hook")
-  useEffect(() => {
-    setEndpoint(`${window.location.origin}/api/hook`)
-  }, [])
+  // The origin exists only in the browser; the server renders the path and the client swaps in the full URL.
+  const endpoint = useSyncExternalStore(
+    () => () => undefined,
+    () => `${window.location.origin}/api/hook`,
+    () => "/api/hook",
+  )
   return (
     <div className="grid gap-2">
       <p className="text-sm text-muted-foreground">

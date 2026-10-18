@@ -203,7 +203,7 @@ export default function Canary() {
     })
   }
 
-  const feedText = !shown ? 'OFFLINE' : undefined
+  const feedText = !shown ? 'NOT WATCHING' : undefined
 
   return (
     <>

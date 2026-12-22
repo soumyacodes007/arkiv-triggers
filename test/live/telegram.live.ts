@@ -7,8 +7,8 @@
 // sends the message once, and the receipt records Telegram's message ID.
 import { existsSync } from "node:fs"
 import { createWalletClient } from "@arkiv-network/sdk"
-import { tiramisu } from "@arkiv-network/sdk/chains"
-import { type Hex, http } from "viem"
+import { rabdi } from "@arkiv-network/sdk/chains"
+import { type Hex, hexToBytes, http } from "viem"
 import { privateKeyToAccount } from "viem/accounts"
 import { SEALED_PREFIX } from "../../src/schema"
 import { createTriggers } from "../../src/sdk"
@@ -22,8 +22,8 @@ const token = process.env.TELEGRAM_BOT_TOKEN
 const chatId = process.env.TELEGRAM_CHAT_ID
 if (!keyA || !keyB || !token || !chatId) throw new Error("set WORKER_A_PRIVATE_KEY, WORKER_B_PRIVATE_KEY, TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env.local")
 const accessKey = process.env.ARKIV_ACCESS_KEY
-const transport = http("https://rpc.tiramisu.db-chain.testnet.arkiv.network", accessKey ? { fetchOptions: { headers: { "X-API-KEY": accessKey } } } : {})
-const walletA: any = createWalletClient({ chain: tiramisu, transport, account: privateKeyToAccount(keyA) })
+const chain = rabdi({ accessKey: accessKey ?? "" })
+const walletA: any = createWalletClient({ chain, transport: http(process.env.ARKIV_RPC_URL), account: privateKeyToAccount(keyA) })
 const app = `trg-tg-${Date.now()}`
 const t = createTriggers({ wallet: walletA, accessKey, app })
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -42,12 +42,13 @@ const rule = await t.createRule({
   action: "telegram",
   worker: workerB,
   chat: sealForWorker(chatId, workerSealKeys(keyB).publicKey),
-  message: "✅ Arkiv Triggers live test: {rule} fired at {time}",
+  message: "✅ OpenTrigger live test: {rule} fired at {time}",
 })
 console.log(`rule ${rule.key.slice(0, 10)}… due at block ${head + 20n}`)
 
 const stored = await t.reader.getEntity(rule.key)
-const payload = new TextDecoder().decode(stored.payload)
+const rawVal = stored.$attributes?.payload?.value ?? stored.payload
+const payload = new TextDecoder().decode(typeof rawVal === "string" ? hexToBytes(rawVal as Hex) : rawVal)
 check("the chat is stored sealed, never in plain text", JSON.parse(payload).chat.startsWith(SEALED_PREFIX) && !payload.includes(chatId))
 
 const worker = await startWorker({ privateKey: keyB, accessKey, app, telegramToken: token, telegramLinking: false, pollMs: 3_000, log: (l) => console.log(`  worker: ${l}`) })

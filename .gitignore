@@ -5,3 +5,5 @@ node_modules/
 .next/
 dist/
 .claude/
+*.sqlite
+*.sqlite-*

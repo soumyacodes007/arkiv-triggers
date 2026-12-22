@@ -9,8 +9,8 @@
 import { existsSync } from "node:fs"
 import { createServer } from "node:http"
 import type { AddressInfo } from "node:net"
-import { ExpirationTime, createWalletClient, str } from "@arkiv-network/sdk"
-import { tiramisu } from "@arkiv-network/sdk/chains"
+import { ExpirationTime, bytes, createWalletClient, defineSchema, str } from "@arkiv-network/sdk"
+import { rabdi } from "@arkiv-network/sdk/chains"
 import { type Hex, http } from "viem"
 import { privateKeyToAccount } from "viem/accounts"
 import { createTriggers } from "../../src/sdk"
@@ -20,8 +20,8 @@ import { startWorker } from "../../src/worker"
 for (const f of [".env.local", ".env"]) if (existsSync(f)) process.loadEnvFile(f)
 const key = process.env.WORKER_A_PRIVATE_KEY as Hex
 const accessKey = process.env.ARKIV_ACCESS_KEY
-const transport = http("https://rpc.tiramisu.db-chain.testnet.arkiv.network", accessKey ? { fetchOptions: { headers: { "X-API-KEY": accessKey } } } : {})
-const wallet: any = createWalletClient({ chain: tiramisu, transport, account: privateKeyToAccount(key) })
+const chain = rabdi({ accessKey: accessKey ?? "" })
+const wallet: any = createWalletClient({ chain, transport: http(process.env.ARKIV_RPC_URL), account: privateKeyToAccount(key) })
 const app = `trg-e2e-${Date.now()}`
 const t = createTriggers({ wallet, accessKey, app })
 const enc = new TextEncoder()
@@ -45,14 +45,16 @@ const srv = createServer((req, res) => {
 await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r))
 const hookUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}/hook`
 
+const TargetSchema = defineSchema({ app: str().indexed(), type: str().indexed(), label: str().indexed(), payload: bytes() })
 const target = (label: string, seconds: number, permissionless = false) =>
-  wallet.createEntity({
-    payload: enc.encode(label),
-    contentType: "text/plain",
-    attributes: { app: str(app), type: str("e2e.target"), label: str(label) },
-    expires: ExpirationTime.fromSeconds(seconds),
-    ...(permissionless ? { flags: { permissionlessExtension: true } } : {}),
-  }) as Promise<{ entityKey: Hex }>
+  wallet.createEntity(
+    TargetSchema,
+    { app: str(app), type: str("e2e.target"), label: str(label), payload: bytes(enc.encode(label)) },
+    {
+      expiration: ExpirationTime.fromSeconds(seconds),
+      ...(permissionless ? { flags: { permissionlessExtension: true } } : {}),
+    },
+  ) as Promise<{ entityKey: Hex }>
 
 console.log("setting up targets and rules…")
 const ta = await target("A", 80)
@@ -64,7 +66,7 @@ const rb = await t.createRule({ name: "B block→webhook", trigger: { on: "block
 const rc = await t.createRule({ name: "C deleted target", trigger: { on: "expire", target: tc.entityKey }, action: "receipt" })
 const rd = await t.createRule({ name: "D keep alive", trigger: { on: "expire", target: td.entityKey, offset: 30n }, action: "extend", extendDays: 1 })
 await wallet.deleteEntity({ entityKey: tc.entityKey }) // C's target goes away early
-const tdBefore = (await t.reader.getEntity(td.entityKey)).expiresAt as bigint
+const tdBefore = (await t.reader.getEntity(td.entityKey)).$expiresAt as bigint
 console.log(`rules A ${ra.key.slice(0, 10)} B ${rb.key.slice(0, 10)} C ${rc.key.slice(0, 10)} D ${rd.key.slice(0, 10)}`)
 
 const worker = await startWorker({ privateKey: key, accessKey, app, allowLocal: true, pollMs: 3_000, heartbeatMs: 30_000, log: (l) => console.log(`  worker: ${l}`) })
@@ -90,7 +92,7 @@ const a = receipts.find((r) => r.rule.toLowerCase() === ra.key.toLowerCase())
 if (a) check("A fired within 10 blocks of its deadline", a.firedAt - a.deadline <= 10n, `${a.firedAt - a.deadline} blocks late`)
 check("B: the webhook arrived once", hits.length === 1, `${hits.length} hits`)
 if (hits[0]) check("B: the webhook signature verifies", (await verifyWebhook(hits[0].body, hits[0].sig, [worker.address])).ok)
-const tdAfter = await t.reader.getEntity(td.entityKey).then((e: any) => e.expiresAt as bigint, () => 0n)
+const tdAfter = await t.reader.getEntity(td.entityKey).then((e: any) => (e.$expiresAt ?? e.expiresAt) as bigint, () => 0n)
 check("D: the target now lives about a day longer", tdAfter > tdBefore + 40_000n, `${tdBefore} → ${tdAfter}`)
 const workers = await t.listWorkers()
 check("the worker's heartbeat is listed and online", workers.some((w) => w.worker.toLowerCase() === worker.address.toLowerCase() && w.online))

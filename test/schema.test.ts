@@ -29,16 +29,15 @@ const TARGET = `0x${"ab".repeat(32)}` as Hex
 const CREATOR = `0x${"c1".repeat(20)}` as Hex
 const WORKER = `0x${"f7".repeat(20)}` as Hex
 
-/** What a query would return for an entity written with these create parameters. */
-function asQueried(p: { attributes?: any; payload: Uint8Array }, extra: Partial<{ key: Hex; creator: Hex; createdAt: bigint; expiresAt: bigint }> = {}) {
+/** What a query would return for an entity written with these SDK 1.0.1 create parameters. */
+function asQueried(p: { values: Record<string, any> }, extra: Partial<{ key: Hex; creator: Hex; createdAt: bigint; expiresAt: bigint }> = {}) {
   return {
-    key: extra.key ?? (`0x${"11".repeat(32)}` as Hex),
-    creator: extra.creator ?? CREATOR,
-    owner: extra.creator ?? CREATOR,
-    createdAt: extra.createdAt ?? 100n,
-    expiresAt: extra.expiresAt ?? 9_999n,
-    payload: p.payload,
-    attributes: p.attributes,
+    $key: extra.key ?? (`0x${"11".repeat(32)}` as Hex),
+    $creator: extra.creator ?? CREATOR,
+    $owner: extra.creator ?? CREATOR,
+    $createdAt: extra.createdAt ?? 100n,
+    $expiresAt: extra.expiresAt ?? 9_999n,
+    $attributes: p.values,
   }
 }
 
@@ -60,7 +59,7 @@ test("an expire rule round-trips through its entity form", () => {
 
 test("a block rule stores fireat as u64, so range queries match it", () => {
   const p = ruleToCreate({ trigger: { on: "block", fireAt: 1_250_000n }, action: "receipt" })
-  const attrs = p.attributes as Record<string, { type: string; value: unknown }>
+  const attrs = p.values as Record<string, { type: string; value: unknown }>
   assert.equal(attrs.fireat.type, "u64")
   assert.equal(attrs.offset.type, "u64")
   assert.equal(parseRule(asQueried(p))!.trigger.on, "block")
@@ -77,8 +76,8 @@ test("every attribute name is lowercase and within Arkiv's limits", () => {
     heartbeatToCreate({ version: "0.1.0", mode: "any", lastBlock: 5n, actions: ["receipt"], sealKey: "0x00" }),
   ]
   for (const p of all) {
-    checkAttributes(p.attributes as any)
-    for (const name of Object.keys(p.attributes!)) assert.match(name, /^[a-z][a-z0-9._-]*$/)
+    checkAttributes(p.values as any)
+    for (const name of Object.keys(p.values)) assert.match(name, /^[a-z][a-z0-9._-]*$/)
   }
   assert.throws(() => checkAttributes({ fireAt: u64(1n) }), SchemaError)
   // The SDK's own str() refuses an over-long value before we see it; our check covers raw values too.
@@ -144,8 +143,8 @@ test("claims, receipts and heartbeats round-trip", () => {
 
 test("entities of another type or version are ignored", () => {
   const p = ruleToCreate({ trigger: { on: "block", fireAt: 10n }, action: "receipt" })
-  const attrs = { ...(p.attributes as any), v: { type: "i32", value: 99 } }
-  assert.equal(parseRule(asQueried({ ...p, attributes: attrs })), undefined)
+  const values = { ...(p.values as any), v: { type: "i32", value: 99 } }
+  assert.equal(parseRule(asQueried({ values })), undefined)
   assert.equal(parseRule(asQueried(claimToCreate(TARGET, WORKER, 1n))), undefined)
 })
 

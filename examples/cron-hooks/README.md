@@ -1,7 +1,7 @@
 # Cron Hooks
 
 Scheduled, signed webhooks with no cron server. You pick a date and time. A public
-[arkiv-triggers](https://github.com/soumyacodes007/arkiv-triggers) worker calls your URL then, signs the
+[OpenTrigger](https://github.com/soumyacodes007/arkiv-triggers) worker calls your URL then, signs the
 request with its wallet key, and writes a receipt to Arkiv that anyone can audit.
 
 This is the **Secure** example of the CROPS properties (censorship resistant, open source, private, secure).

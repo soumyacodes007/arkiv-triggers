@@ -4,7 +4,7 @@
 // The rule is written by worker-a's wallet (WORKER_A_PRIVATE_KEY), so the deployed worker must use another key.
 import { existsSync } from "node:fs"
 import { createWalletClient } from "@arkiv-network/sdk"
-import { tiramisu } from "@arkiv-network/sdk/chains"
+import { rabdi } from "@arkiv-network/sdk/chains"
 import { type Hex, http } from "viem"
 import { privateKeyToAccount } from "viem/accounts"
 import { createTriggers } from "../../src/sdk"
@@ -12,8 +12,8 @@ import { createTriggers } from "../../src/sdk"
 for (const f of [".env.local", ".env"]) if (existsSync(f)) process.loadEnvFile(f)
 const target = (process.env.DEPLOYED_WORKER ?? process.env.WORKER_B_ADDRESS) as Hex
 const accessKey = process.env.ARKIV_ACCESS_KEY
-const transport = http("https://rpc.tiramisu.db-chain.testnet.arkiv.network", accessKey ? { fetchOptions: { headers: { "X-API-KEY": accessKey } } } : {})
-const wallet: any = createWalletClient({ chain: tiramisu, transport, account: privateKeyToAccount(process.env.WORKER_A_PRIVATE_KEY as Hex) })
+const chain = rabdi({ accessKey: accessKey ?? "" })
+const wallet: any = createWalletClient({ chain, transport: http(process.env.ARKIV_RPC_URL), account: privateKeyToAccount(process.env.WORKER_A_PRIVATE_KEY as Hex) })
 const t = createTriggers({ wallet, accessKey, app: `trg-deployed-${Date.now()}` })
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 let failed = 0

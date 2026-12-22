@@ -2,18 +2,18 @@
 // happened while the worker was down? Also: does a live WebSocket watch (no fromBlock) see a create,
 // and does an entity reaching its expiry emit any event at all?
 //   npx tsx spike/02-replay-events.ts
-import { ExpirationTime, str } from "@arkiv-network/sdk"
+import { ExpirationTime, bytes, defineSchema, str } from "@arkiv-network/sdk"
 import { SPIKE_APP, check, publicClient, sleep, socketClient, walletFor } from "./lib"
 
+const SpikeEventSchema = defineSchema({ app: str().indexed(), type: str().indexed(), label: str().indexed(), payload: bytes() })
 const wallet = walletFor("WORKER_A_PRIVATE_KEY")
 const enc = new TextEncoder()
-const mk = (label: string, expires = ExpirationTime.fromMinutes(15)) =>
-  wallet.createEntity({
-    payload: enc.encode(label),
-    contentType: "text/plain",
-    attributes: { app: SPIKE_APP, type: "spike.event", label: str(label) },
-    expires,
-  })
+const mk = (label: string, expiration = ExpirationTime.fromMinutes(15)) =>
+  wallet.createEntity(
+    SpikeEventSchema,
+    { app: str(SPIKE_APP), type: str("spike.event"), label: str(label), payload: bytes(enc.encode(label)) },
+    { expiration },
+  )
 
 // 1. A live WebSocket watch sees a create as it happens.
 const live: string[] = []
@@ -36,10 +36,9 @@ const short = await mk("expires-while-down", ExpirationTime.fromBlocks(5))
 console.log(`saved block ${saved}; created+deleted ${doomed.entityKey}; short-lived ${short.entityKey}`)
 await sleep(25_000) // let the short-lived entity pass its expiry block
 
-// 3. "Restart": replay from the saved block over plain HTTP polling.
+// 3. "Restart": replay from the saved block over HTTP log queries (SDK 1.0.1 removed fromBlock on watchEntityEvents).
 const seen: { name: string; key: string }[] = []
 const replay = publicClient.watchEntityEvents({
-  fromBlock: saved,
   onEvent: (e: any) => seen.push({ name: e.eventName ?? e.type ?? "?", key: String(e.entityKey).toLowerCase() }),
   onError: (err: Error) => console.log(`replay error: ${err.message}`),
 })

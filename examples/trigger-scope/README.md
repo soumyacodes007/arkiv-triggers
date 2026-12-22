@@ -1,6 +1,6 @@
 # Trigger Scope
 
-A read-only, public explorer for the [Arkiv Triggers](https://github.com/soumyacodes007/arkiv-triggers)
+A read-only, public explorer for the [OpenTrigger](https://github.com/soumyacodes007/arkiv-triggers)
 network. It shows which workers are online, streams the receipts they write, and audits any rule by its key.
 
 It is the open-source pillar of the CROPS set (censorship resistant, open source, private, secure):

@@ -2,7 +2,7 @@
 
 Four small Next.js apps built on the published SDK (`npm install arkiv-triggers`), one for each pillar of
 Ethereum's CROPS mandate: censorship resistant, open source, private, secure. They only write rules and
-read receipts; the open network of Triggers workers fires the rules, so none of them runs a scheduler.
+read receipts; the open network of OpenTrigger workers fires the rules, so none of them runs a scheduler.
 
 | Pillar | App | What it shows | Look |
 |---|---|---|---|
@@ -13,7 +13,7 @@ read receipts; the open network of Triggers workers fires the rules, so none of 
 
 Each app's README says how to run it (`npm install`, then `npm run dev`). They need Node 22; the apps that
 write need a wallet (MetaMask, or a testnet session wallet kept in the browser) with a little test GLM from
-the [faucet](https://hub.arkiv.network/faucet), and a Triggers worker online.
+the [faucet](https://hub.arkiv.network/faucet), and a OpenTrigger worker online.
 
 Shared by all four:
 - **Reads straight from Arkiv** in the browser, with an optional read-only relay (`/api/arkiv`) that adds an

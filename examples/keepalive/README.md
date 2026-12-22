@@ -92,7 +92,7 @@ numbers are `bigint`; they are converted to strings before they go into state or
 ## Run it
 
 You need a wallet with test GLM (from https://hub.arkiv.network/faucet), or use the session wallet and fund its
-address from the faucet. You also need a Triggers worker that is online: a rule is only fired by a worker, so a canary
+address from the faucet. You also need a OpenTrigger worker that is online: a rule is only fired by a worker, so a canary
 has no effect without one.
 
 ```bash

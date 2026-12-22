@@ -42,7 +42,7 @@ export default function WorkersTable({ limit }: { limit?: number }) {
       {workersError && <ErrorNote key={workersError.id} error={workersError} onRetry={refreshWorkers} />}
       <div className="table-wrap">
         <table className="ws-table">
-          <caption className="sr-only">Workers seen on Arkiv Triggers</caption>
+          <caption className="sr-only">Workers seen on OpenTrigger</caption>
           <thead>
             <tr>
               <th scope="col">status</th>

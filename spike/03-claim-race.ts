@@ -1,31 +1,37 @@
 // Open question 4: when two workers claim the same rule, can "oldest claim wins" be decided from
 // what a query returns? Two claims written in the same block have the same $createdAt, and queries
 // return no transaction or log index, so the tie needs a deterministic second key.
-// This run uses one funded wallet: two claims in one batch (same block) plus one in a later block.
-// The two-wallet version needs a second funded worker wallet (WORKER_B_PRIVATE_KEY).
 //   npx tsx spike/03-claim-race.ts
-import { ExpirationTime, str } from "@arkiv-network/sdk"
+import { ExpirationTime, defineSchema, str } from "@arkiv-network/sdk"
 import { and, eq } from "@arkiv-network/sdk/query"
 import { SPIKE_APP, balance, check, publicClient, walletFor } from "./lib"
 
-const enc = new TextEncoder()
+const SpikeClaimSchema = defineSchema({
+  app: str().indexed(),
+  type: str().indexed(),
+  rule: str().indexed(),
+  worker: str().indexed(),
+})
+
 const rule = `0xrule${Date.now()}`
 const claim = (worker: string) => ({
-  payload: enc.encode(""),
-  contentType: "text/plain",
-  attributes: { app: SPIKE_APP, type: "trg.claim", rule: str(rule), worker: str(worker) },
-  expires: ExpirationTime.fromSeconds(60),
+  schema: SpikeClaimSchema,
+  values: { app: str(SPIKE_APP), type: str("trg.claim"), rule: str(rule), worker: str(worker) },
+  expiration: ExpirationTime.fromSeconds(60),
 })
 
 async function claimsFor() {
-  const out: { key: string; createdAt: bigint; worker: string; expiresAt: bigint }[] = []
-  for await (const e of publicClient
-    .select({ key: true, createdAt: true, expiresAt: true, attributes: true })
+  const page = await publicClient
+    .select({ $key: true, $createdAt: true, $expiresAt: true, $attributes: true })
     .where(and(eq("app", str(SPIKE_APP)), eq("type", str("trg.claim")), eq("rule", str(rule))))
     .limit(50)
-    .atBlock(await publicClient.getBlockNumber()))
-    out.push({ key: e.key!, createdAt: e.createdAt!, expiresAt: e.expiresAt!, worker: String(e.attributes!.worker.value) })
-  return out
+    .fetch()
+  return page.entities.map((e) => ({
+    key: e.$key!,
+    createdAt: e.$createdAt!,
+    expiresAt: e.$expiresAt!,
+    worker: String(e.$attributes!.worker.value),
+  }))
 }
 
 /** The winner: earliest $createdAt, then the lowest entity key. Every worker computes the same answer. */
@@ -34,7 +40,8 @@ const winner = (cs: { key: string; createdAt: bigint }[]) =>
 
 const a = walletFor("WORKER_A_PRIVATE_KEY")
 const same = await a.executeBatch({ creates: [claim("worker-x"), claim("worker-y")] })
-const later = await a.createEntity(claim("worker-z"))
+const cZ = claim("worker-z")
+const later = await a.createEntity(cZ.schema, cZ.values, { expiration: cZ.expiration })
 console.log(`batch ${same.txHash}, later ${later.txHash}`)
 
 const cs = await claimsFor()
@@ -47,7 +54,12 @@ check("a 60 s claim lives about 30 blocks", cs.every((c) => Number(c.expiresAt -
 
 const b = process.env.WORKER_B_PRIVATE_KEY ? walletFor("WORKER_B_PRIVATE_KEY") : undefined
 if (b && (await balance(b.account.address)) > 0) {
-  const [r1, r2] = await Promise.all([a.createEntity(claim("wallet-a")), b.createEntity(claim("wallet-b"))])
+  const cA = claim("wallet-a")
+  const cB = claim("wallet-b")
+  const [r1, r2] = await Promise.all([
+    a.createEntity(cA.schema, cA.values, { expiration: cA.expiration }),
+    b.createEntity(cB.schema, cB.values, { expiration: cB.expiration }),
+  ])
   console.log(`two-wallet race: ${r1.txHash} vs ${r2.txHash}`)
   const all = await claimsFor()
   const racers = all.filter((c) => c.worker.startsWith("wallet-"))

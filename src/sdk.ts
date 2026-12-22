@@ -2,8 +2,7 @@
 // It needs only an Arkiv wallet (for writes) or nothing at all (for reads): never a server URL,
 // because everything lives on Arkiv.
 
-import { createPublicClient, str, u64 } from "@arkiv-network/sdk"
-import { tiramisu } from "@arkiv-network/sdk/chains"
+import { type Expression, createPublicClient, str, u64 } from "@arkiv-network/sdk"
 import { and, eq, gte } from "@arkiv-network/sdk/query"
 import { type Hex, http, verifyMessage } from "viem"
 import {
@@ -23,18 +22,20 @@ import {
   ruleWarnings,
 } from "./schema"
 import { followEvents } from "./feed"
-import { pageAll } from "./query"
+import { type NetworkConfig, type NetworkName, networkToChain, resolveNetwork } from "./network/registry"
+import { describeError, pageAll, rpcOptions } from "./query"
+import { BoundedCache, BoundedSet } from "./storage/lru"
 import { type BlockClock, toBlock as blockAt, toDate as dateAt } from "./time"
 
-export const DEFAULT_RPC_URL = "https://rpc.tiramisu.db-chain.testnet.arkiv.network"
-export const DEFAULT_WS_URL = "wss://rpc.tiramisu.db-chain.testnet.arkiv.network"
+export const DEFAULT_RPC_URL = "https://rpc.rabdi.db-chain.testnet.arkiv.network"
+export const DEFAULT_WS_URL = "wss://rpc.rabdi.db-chain.testnet.arkiv.network"
 
 export class TriggersError extends Error {}
 
-/** The wallet methods the SDK writes with (an Arkiv SDK wallet client). */
+/** The wallet methods the SDK writes with (an Arkiv SDK 1.0.1 wallet client). */
 type Writer = {
   account?: { address: Hex } | undefined
-  createEntity: (p: any) => Promise<{ entityKey: Hex; txHash: Hex }>
+  createEntity: (schema: any, values: any, options: any) => Promise<{ entityKey: Hex; txHash: Hex }>
   executeBatch: (p: any) => Promise<{ txHash: Hex; createdEntities: Hex[] }>
   deleteEntity: (p: { entityKey: Hex }) => Promise<{ txHash: Hex }>
 }
@@ -46,6 +47,8 @@ export type TriggersOptions = {
   publicClient?: any
   rpcUrl?: string
   wsUrl?: string
+  /** Arkiv network preset ("rabdi" | "tiramisu") or custom NetworkConfig. */
+  network?: NetworkName | NetworkConfig
   /** An Arkiv access key for higher rate limits. Server side only: it is a secret. */
   accessKey?: string
   /** Written as the rule's `app` attribute, so an app can find only its own rules. */
@@ -84,39 +87,50 @@ export type WatchHandlers = {
 }
 
 export function createTriggers(opts: TriggersOptions = {}) {
-  const rpcUrl = opts.rpcUrl ?? DEFAULT_RPC_URL
-  const wsUrl = opts.wsUrl ?? DEFAULT_WS_URL
+  const net = resolveNetwork(opts.network)
+  const chain = networkToChain(net, opts.accessKey)
+  const rpcUrl = opts.rpcUrl ?? net.rpcUrls[0]?.url ?? DEFAULT_RPC_URL
+  const wsUrl = opts.wsUrl ?? net.rpcUrls[0]?.wsUrl ?? DEFAULT_WS_URL
   const headers = opts.accessKey ? { "X-API-KEY": opts.accessKey } : undefined
-  const reader: any = opts.publicClient ?? createPublicClient({ chain: tiramisu, transport: http(rpcUrl, headers ? { fetchOptions: { headers } } : {}) })
+  const reader: any = opts.publicClient ?? createPublicClient({ chain, transport: http(rpcUrl, rpcOptions(headers)) })
 
   function wallet(): Writer {
     if (!opts.wallet) throw new TriggersError("pass a wallet to createTriggers({ wallet }) to create or delete rules")
     return opts.wallet
   }
 
-  /** Pages through a query pinned to one block, failing after 30 s rather than hanging (friction #10). */
+  /** Pages through a query, failing after 30 s rather than hanging (friction #10). */
   const all = <T>(build: (c: any) => any, map: (e: any) => T | undefined) => pageAll(reader, build, map)
-  const FULL = { key: true, creator: true, owner: true, createdAt: true, expiresAt: true, attributes: true, payload: true } as const
+  const FULL = { $key: true, $creator: true, $owner: true, $createdAt: true, $expiresAt: true, $attributes: true } as const
 
   async function targetExpiresAt(target: Hex): Promise<bigint | undefined> {
     try {
       const e = await reader.getEntity(target)
-      return e.expiresAt as bigint
-    } catch {
-      return undefined
+      return (e.$expiresAt ?? e.expiresAt) as bigint
+    } catch (e) {
+      // Only "no such entity" means gone. A refused or failed read (an exhausted quota, a timeout) is
+      // reported as itself, not as a missing target.
+      if ((e as Error)?.name === "NoEntityFoundError") return undefined
+      throw new TriggersError(`could not read target ${target}: ${describeError(e)}`)
     }
   }
 
   async function prepare(input: RuleInput) {
     const withApp = { app: opts.app, ...input }
     if (input.trigger.on !== "expire") return ruleToCreate(withApp)
-    const exp = await targetExpiresAt(input.trigger.target)
+    // A target created a moment ago can be missing from reads for a second or two (friction #5).
+    let exp = await targetExpiresAt(input.trigger.target)
+    for (let i = 0; i < 8 && exp === undefined; i++) {
+      await new Promise((r) => setTimeout(r, 1_250))
+      exp = await targetExpiresAt(input.trigger.target)
+    }
     if (exp === undefined) throw new TriggersError(`target ${input.trigger.target} was not found: it has expired, been deleted, or never existed`)
     return ruleToCreate(withApp, { targetExpiresAt: exp })
   }
 
   async function createRule(input: RuleInput): Promise<{ key: Hex; txHash: Hex; warnings: string[] }> {
-    const res = await wallet().createEntity(await prepare(input))
+    const p = await prepare(input)
+    const res = await wallet().createEntity(p.schema, p.values, { expiration: p.expiration })
     return { key: res.entityKey, txHash: res.txHash, warnings: ruleWarnings(input) }
   }
 
@@ -132,7 +146,7 @@ export function createTriggers(opts: TriggersOptions = {}) {
   }
 
   async function listReceipts(filter: { rule?: Hex; creator?: Hex; sinceBlock?: bigint } = {}): Promise<Receipt[]> {
-    const where = [eq("type", str(TYPES.receipt))]
+    const where: Expression<any>[] = [eq("type", str(TYPES.receipt))]
     if (filter.rule) where.push(eq("rule", str(filter.rule.toLowerCase())))
     if (filter.creator) where.push(eq("rulecreator", str(filter.creator.toLowerCase())))
     if (filter.sinceBlock !== undefined) where.push(gte("firedat", u64(filter.sinceBlock)))
@@ -154,7 +168,7 @@ export function createTriggers(opts: TriggersOptions = {}) {
 
   /** Every rule a wallet created, with its status (from receipts) and its current deadline. */
   async function listRules(filter: { creator: Hex; app?: string }): Promise<RuleWithStatus[]> {
-    const where = [eq("type", str(TYPES.rule))]
+    const where: Expression<any>[] = [eq("type", str(TYPES.rule))]
     if (filter.app) where.push(eq("app", str(filter.app)))
     const [rules, receipts] = await Promise.all([
       all((c) => c.select(FULL).where(and(where)).createdBy(filter.creator), parseRule),
@@ -196,7 +210,7 @@ export function createTriggers(opts: TriggersOptions = {}) {
 
   /** Workers from their heartbeats. An expired heartbeat drops out of queries, so these are the live ones. */
   async function listWorkers(filter: { operator?: Hex } = {}): Promise<WorkerInfo[]> {
-    const where = [eq("type", str(TYPES.heartbeat))]
+    const where: Expression<any>[] = [eq("type", str(TYPES.heartbeat))]
     if (filter.operator) where.push(eq("operator", str(filter.operator.toLowerCase())))
     const head: bigint = await reader.getBlockNumber()
     const beats = await all((c) => c.select(FULL).where(and(where)), parseHeartbeat)
@@ -211,9 +225,9 @@ export function createTriggers(opts: TriggersOptions = {}) {
   function watch(h: WatchHandlers): () => void {
     let stopped = false
     let receiptFloor = 0n
-    const seenReceipts = new Set<string>()
-    const seenRules = new Set<string>()
-    const seenBeats = new Map<string, bigint>()
+    const seenReceipts = new BoundedSet<string>({ maxSize: 10_000 })
+    const seenRules = new BoundedSet<string>({ maxSize: 10_000 })
+    const seenBeats = new BoundedCache<string, bigint>({ maxSize: 1_000 })
     let primed = false
 
     async function refresh(emit: boolean) {
@@ -281,6 +295,7 @@ export function createTriggers(opts: TriggersOptions = {}) {
           h.onStatus?.("reconnecting")
         },
       },
+      { chain },
     )
     return () => {
       stopped = true

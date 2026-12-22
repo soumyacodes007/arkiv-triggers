@@ -4,8 +4,8 @@
 // outage. Reconnecting on every onError call therefore multiplied subscriptions on a dead socket
 // (arkiv/friction.md #11). Here only the current connection may reconnect, once, after closing its socket.
 import { createPublicClient } from "@arkiv-network/sdk"
-import { tiramisu } from "@arkiv-network/sdk/chains"
-import { webSocket } from "viem"
+import { type Chain, webSocket } from "viem"
+import { NETWORKS, networkToChain } from "./network/registry"
 
 export const FEED_BACKOFF_MS = [1_000, 2_000, 5_000, 10_000]
 
@@ -15,16 +15,17 @@ export type FeedStatus = { onUp?: () => void; onDown?: (err: Error) => void }
 
 /** Makes the client one connection uses; tests pass a fake. */
 export type FeedClientFactory = (wsUrl: string) => any
-const defaultClient: FeedClientFactory = (wsUrl) =>
-  createPublicClient({ chain: tiramisu, transport: webSocket(wsUrl, { reconnect: false }) })
+const makeDefaultClient = (chain: Chain): FeedClientFactory => (wsUrl) =>
+  createPublicClient({ chain, transport: webSocket(wsUrl, { reconnect: false }) })
 
 export function followEvents(
   wsUrl: string,
   handlers: FeedHandlers,
   status: FeedStatus = {},
-  opts: { client?: FeedClientFactory; backoffMs?: number[] } = {},
+  opts: { client?: FeedClientFactory; chain?: Chain; backoffMs?: number[] } = {},
 ): () => void {
   const backoff = opts.backoffMs ?? FEED_BACKOFF_MS
+  const clientFactory = opts.client ?? makeDefaultClient(opts.chain ?? networkToChain(NETWORKS.rabdi))
   let stopped = false
   let gen = 0
   let attempt = 0
@@ -35,7 +36,7 @@ export function followEvents(
     if (stopped) return
     const my = ++gen
     const live = () => my === gen && !stopped
-    const ws = (opts.client ?? defaultClient)(wsUrl)
+    const ws = clientFactory(wsUrl)
     let stop: (() => void) | undefined
     let failed = false
     const close = () => {

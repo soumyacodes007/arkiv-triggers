@@ -77,7 +77,7 @@ You need:
 - A browser wallet (MetaMask), or nothing at all: the session wallet needs no extension.
 - Some test GLM on Arkiv Tiramisu for the wallet you use. Get it from https://hub.arkiv.network/faucet.
 - A Telegram account, to talk to the bot https://t.me/arku678_bot.
-- A Triggers worker online that can send Telegram messages. The app says so clearly if none is online.
+- A OpenTrigger worker online that can send Telegram messages. The app says so clearly if none is online.
 
 ```bash
 npm install

@@ -11,7 +11,7 @@ import { existsSync } from "node:fs"
 import { createServer } from "node:http"
 import type { AddressInfo } from "node:net"
 import { createWalletClient } from "@arkiv-network/sdk"
-import { tiramisu } from "@arkiv-network/sdk/chains"
+import { rabdi } from "@arkiv-network/sdk/chains"
 import { type Hex, http } from "viem"
 import { privateKeyToAccount } from "viem/accounts"
 import { claimToCreate } from "../../src/schema"
@@ -23,9 +23,9 @@ for (const f of [".env.local", ".env"]) if (existsSync(f)) process.loadEnvFile(f
 const keyA = process.env.WORKER_A_PRIVATE_KEY as Hex
 const keyB = process.env.WORKER_B_PRIVATE_KEY as Hex
 const accessKey = process.env.ARKIV_ACCESS_KEY
-const transport = http("https://rpc.tiramisu.db-chain.testnet.arkiv.network", accessKey ? { fetchOptions: { headers: { "X-API-KEY": accessKey } } } : {})
+const chain = rabdi({ accessKey: accessKey ?? "" })
 const accountA = privateKeyToAccount(keyA)
-const walletA: any = createWalletClient({ chain: tiramisu, transport, account: accountA })
+const walletA: any = createWalletClient({ chain, transport: http(process.env.ARKIV_RPC_URL), account: accountA })
 const app = `trg-net-${Date.now()}`
 const t = createTriggers({ wallet: walletA, accessKey, app })
 /** How many race rules, and over how many consecutive blocks they come due (NET_RULES=100 for a load run). */
@@ -65,9 +65,11 @@ const raceInputs = Array.from({ length: RACE }, (_, i) =>
 const race = { keys: [] as Hex[] }
 for (let i = 0; i < raceInputs.length; i += 25) race.keys.push(...(await t.createRules(raceInputs.slice(i, i + 25))).keys)
 // worker-a "crashes" right after claiming T: a live claim that nobody will act on.
-const fake = await walletA.createEntity(claimToCreate(takeover.key, accountA.address, head + 10n))
+const fakeSpec = claimToCreate(takeover.key, accountA.address, head + 10n)
+const fake = await walletA.createEntity(fakeSpec.schema, fakeSpec.values, { expiration: fakeSpec.expiration })
 const fakeClaim = await t.reader.getEntity(fake.entityKey)
-console.log(`head ${head}; fake claim on T lives until block ${fakeClaim.expiresAt}`)
+const fakeExpires = (fakeClaim.$expiresAt ?? fakeClaim.expiresAt) as bigint
+console.log(`head ${head}; fake claim on T lives until block ${fakeExpires}`)
 
 const logFor = (name: string) => (l: string) => console.log(`  ${name}: ${l}`)
 const common = { accessKey, app, allowLocal: true, pollMs: 3_000, heartbeatMs: 30_000 }
@@ -98,8 +100,8 @@ if (tr[0]) {
   const byHolder = lower(tr[0].worker) === A
   check(
     "T: resumed by the lease holder, or fired by another worker only after the lease lapsed",
-    byHolder || tr[0].firedAt >= (fakeClaim.expiresAt as bigint),
-    `${byHolder ? "worker-a resumed its own lease" : "worker-b took over"}; fired ${tr[0].firedAt}, lease ended ${fakeClaim.expiresAt}`,
+    byHolder || tr[0].firedAt >= fakeExpires,
+    `${byHolder ? "worker-a resumed its own lease" : "worker-b took over"}; fired ${tr[0].firedAt}, lease ended ${fakeExpires}`,
   )
 }
 

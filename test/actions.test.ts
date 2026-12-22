@@ -41,12 +41,19 @@ function ctx(rule: Partial<Rule>, extra: Partial<ActionContext> = {}): ActionCon
 }
 
 async function server(statuses: number[]) {
-  const hits: { body: string; sig: string; event: string }[] = []
+  const hits: { body: string; sig: string; event: string; ts: string; headers: Record<string, string | undefined> }[] = []
   const s = createServer((req, res) => {
     let body = ""
     req.on("data", (c) => (body += c))
     req.on("end", () => {
-      hits.push({ body, sig: String(req.headers[WEBHOOK_HEADERS.signature]), event: String(req.headers[WEBHOOK_HEADERS.event]) })
+      const headers = req.headers as Record<string, string | undefined>
+      hits.push({
+        body,
+        sig: String(headers[WEBHOOK_HEADERS.signature]),
+        event: String(headers[WEBHOOK_HEADERS.event]),
+        ts: String(headers[WEBHOOK_HEADERS.timestamp]),
+        headers,
+      })
       res.statusCode = statuses[Math.min(hits.length - 1, statuses.length - 1)]
       res.end("ok")
     })
@@ -55,15 +62,18 @@ async function server(statuses: number[]) {
   return { url: `http://127.0.0.1:${(s.address() as AddressInfo).port}/hook`, hits, close: () => s.close() }
 }
 
-test("a webhook is signed by the worker and carries the filled message", async () => {
+test("a webhook is signed by the worker (v2 + timestamp) and carries the filled message", async () => {
   const srv = await server([200])
   const out = await RUNNERS.webhook(ctx({ url: srv.url, message: "{rule} at {time}", name: "Lease" }, { allowLocal: true }))
   srv.close()
   assert.equal(out.ok, true)
   assert.equal(out.result.code, 200)
   assert.equal(srv.hits.length, 1)
-  const v = await verifyWebhook(srv.hits[0].body, srv.hits[0].sig, [account.address])
+  assert.ok(srv.hits[0].sig.startsWith("v2,"), "uses v2 signature prefix")
+  assert.match(srv.hits[0].ts, /^\d+$/, "carries x-trg-timestamp")
+  const v = await verifyWebhook(srv.hits[0].body, srv.hits[0].headers, [account.address])
   assert.equal(v.ok, true)
+  if (v.ok) assert.equal(v.version, "v2")
   assert.equal(JSON.parse(srv.hits[0].body).message, "Lease at 2026-10-17 16:00 UTC")
 })
 

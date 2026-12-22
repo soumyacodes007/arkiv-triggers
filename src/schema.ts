@@ -1,7 +1,7 @@
 // Entity formats shared by the SDK and the worker: rules, claims, receipts and heartbeats.
 //
-// The rule of thumb from the PRD: what workers search on goes in attributes, everything else in the
-// payload. Attribute names are lowercase (the node rejects uppercase), and every number a query
+// Migrated to @arkiv-network/sdk@1.0.1 schema-first API (`defineSchema`, `expiration`, `$`-prefixed
+// system fields). Attribute names are lowercase (the node rejects uppercase), and every number a query
 // compares is a u64 (a bare number is an i32 and silently never matches a u64 range).
 
 import {
@@ -10,11 +10,14 @@ import {
   MAX_ATTRIBUTES,
   MAX_NAME_BYTES,
   MAX_STRING_BYTES,
+  type Schema,
+  bytes,
+  defineSchema,
   i32,
   str,
   u64,
 } from "@arkiv-network/sdk"
-import type { Hex } from "viem"
+import { type Hex, hexToBytes } from "viem"
 
 /** Format version written as the `v` attribute on every entity, so the format can grow safely. */
 export const SCHEMA_VERSION = 1
@@ -27,7 +30,7 @@ export const TYPES = {
   heartbeat: "trg.worker",
 } as const
 
-/** Arkiv's Tiramisu block time, in seconds. */
+/** Arkiv's block time, in seconds (default; live workers calibrate from getBlockTiming()). */
 export const BLOCK_SECONDS = 2
 
 /** How long each kind of entity lives. */
@@ -43,6 +46,54 @@ export const LIFETIMES = {
 } as const
 
 const DAY_BLOCKS = BigInt((24 * 3600) / BLOCK_SECONDS)
+
+// ---- Arkiv SDK 1.0.1 Schemas (unnamed to keep exact lowercase attribute layout without $schema) --
+
+export const RuleSchema: Schema = defineSchema({
+  type: str().indexed(),
+  v: i32().indexed(),
+  app: str().indexed(),
+  on: str().indexed(),
+  action: str().indexed(),
+  worker: str().indexed(),
+  repeat: str().indexed(),
+  offset: u64().indexed(),
+  target: str().indexed().optional(),
+  fireat: u64().indexed().optional(),
+  payload: bytes(),
+})
+
+export const ClaimSchema: Schema = defineSchema({
+  type: str().indexed(),
+  v: i32().indexed(),
+  rule: str().indexed(),
+  worker: str().indexed(),
+  deadline: u64().indexed(),
+})
+
+export const ReceiptSchema: Schema = defineSchema({
+  type: str().indexed(),
+  v: i32().indexed(),
+  rule: str().indexed(),
+  rulecreator: str().indexed(),
+  action: str().indexed(),
+  status: str().indexed(),
+  deadline: u64().indexed(),
+  firedat: u64().indexed(),
+  payload: bytes(),
+})
+
+export const HeartbeatSchema: Schema = defineSchema({
+  type: str().indexed(),
+  v: i32().indexed(),
+  version: str().indexed(),
+  mode: str().indexed(),
+  lastblock: u64().indexed(),
+  actions: str().indexed(),
+  operator: str().indexed().optional(),
+  sealkeyver: i32().indexed().optional(),
+  payload: bytes(),
+})
 
 // ---- actions --------------------------------------------------------------------------------
 
@@ -124,6 +175,8 @@ export type RuleInput = {
   url?: string
   /** Days to extend the target by, for the extend action. */
   extendDays?: number
+  /** How extend computes the new expiry: "additive" adds onto current $expiresAt (default); "fromNow" resets from now. */
+  extendMode?: "additive" | "fromNow"
   /** "any" public worker, or one worker's address. */
   worker?: "any" | Hex
   repeat?: "once"
@@ -149,7 +202,7 @@ export type Rule = Omit<RuleInput, "worker" | "repeat" | "retries"> & {
 export class SchemaError extends Error {}
 
 const enc = new TextEncoder()
-const bytes = (s: string) => enc.encode(s).length
+const byteLen = (s: string) => enc.encode(s).length
 const HEX40 = /^0x[0-9a-fA-F]{40}$/
 const HEX64 = /^0x[0-9a-fA-F]{64}$/
 
@@ -163,13 +216,15 @@ export function validateRule(input: RuleInput): void {
   if (t.on === "block" && t.fireAt <= 0n) fail("trigger.fireAt must be a block height")
   if (t.offset !== undefined && t.offset < 0n) fail("trigger.offset cannot be negative")
   if (!ACTION_NAMES.includes(input.action)) fail(`action must be one of ${ACTION_NAMES.join(", ")}`)
-  if (input.worker && input.worker !== "any" && !HEX40.test(input.worker)) fail("worker must be \"any\" or a worker address")
-  if (input.app !== undefined && bytes(input.app) > MAX_STRING_BYTES) fail(`app must be at most ${MAX_STRING_BYTES} bytes`)
+  if (input.worker && input.worker !== "any" && !HEX40.test(input.worker)) fail('worker must be "any" or a worker address')
+  if (input.app !== undefined && byteLen(input.app) > MAX_STRING_BYTES) fail(`app must be at most ${MAX_STRING_BYTES} bytes`)
 
   if (input.action === "telegram") {
     if (!input.message) fail("a telegram rule needs a message")
     if (!input.chat) fail("a telegram rule needs a chat sealed with sealForWorker")
-    if (input.chat && !input.chat.startsWith(SEALED_PREFIX)) fail("chat must be sealed with sealForWorker; a plain chat ID would be public")
+    if (input.chat && !input.chat.startsWith(SEALED_PREFIX) && !input.chat.startsWith(SEALED_V2_PREFIX)) {
+      fail("chat must be sealed with sealForWorker or sealForWorkerV2; a plain chat ID would be public")
+    }
   }
   if (input.action === "webhook") {
     if (!input.url) fail("a webhook rule needs a url")
@@ -179,8 +234,6 @@ export function validateRule(input: RuleInput): void {
     } catch {
       fail("url is not a valid URL")
     }
-    // Plain http is allowed only for a developer's own machine; public workers refuse private
-    // addresses when they fire, so such a rule only ever works on a local worker.
     const local = u && (u.hostname === "localhost" || u.hostname === "127.0.0.1")
     if (u && u.protocol !== "https:" && !(local && u.protocol === "http:")) fail("url must start with https://")
   }
@@ -212,14 +265,25 @@ export function deadlineOf(trigger: Trigger, targetExpiresAt?: bigint): bigint {
 
 /**
  * The create parameters for a rule. `targetExpiresAt` is the target's current `$expiresAt` for an
- * expire rule; the rule then lives until that deadline plus the grace period. The worker re-reads the
- * target when it fires, so a target extended later still fires at its new deadline.
+ * expire rule; the rule then lives until that deadline plus the grace period.
  */
-export function ruleToCreate(input: RuleInput, ctx: { targetExpiresAt?: bigint } = {}): CreateEntityParameters {
+export function ruleToCreate(
+  input: RuleInput,
+  ctx: { targetExpiresAt?: bigint } = {},
+): CreateEntityParameters<typeof RuleSchema> {
   validateRule(input)
   const t = input.trigger
   const deadline = deadlineOf(t, ctx.targetExpiresAt)
-  const attributes: Record<string, any> = {
+  const payload = {
+    name: input.name,
+    message: input.message,
+    chat: input.chat,
+    url: input.url,
+    extendDays: input.extendDays,
+    ...(input.extendMode ? { extendMode: input.extendMode } : {}),
+    retries: input.retries ?? 3,
+  }
+  const values: Record<string, any> = {
     type: str(TYPES.rule),
     v: i32(SCHEMA_VERSION),
     app: str(input.app ?? "arkiv-triggers"),
@@ -228,24 +292,16 @@ export function ruleToCreate(input: RuleInput, ctx: { targetExpiresAt?: bigint }
     worker: str((input.worker ?? "any").toLowerCase()),
     repeat: str(input.repeat ?? "once"),
     offset: u64(t.offset ?? 0n),
+    payload: bytes(enc.encode(JSON.stringify(payload))),
   }
-  if (t.on === "expire") attributes.target = str(t.target.toLowerCase())
-  if (t.on === "block") attributes.fireat = u64(t.fireAt)
-  checkAttributes(attributes)
+  if (t.on === "expire") values.target = str(t.target.toLowerCase())
+  if (t.on === "block") values.fireat = u64(t.fireAt)
+  checkAttributes(values)
 
-  const payload = {
-    name: input.name,
-    message: input.message,
-    chat: input.chat,
-    url: input.url,
-    extendDays: input.extendDays,
-    retries: input.retries ?? 3,
-  }
   return {
-    payload: enc.encode(JSON.stringify(payload)),
-    contentType: "application/json",
-    attributes,
-    expires: ExpirationTime.atBlock(deadline + BigInt(LIFETIMES.ruleGraceDays) * DAY_BLOCKS, {
+    schema: RuleSchema,
+    values: values as CreateEntityParameters<typeof RuleSchema>["values"],
+    expiration: ExpirationTime.atBlock(deadline + BigInt(LIFETIMES.ruleGraceDays) * DAY_BLOCKS, {
       atLeast: ExpirationTime.fromDays(1),
     }),
   }
@@ -253,7 +309,7 @@ export function ruleToCreate(input: RuleInput, ctx: { targetExpiresAt?: bigint }
 
 /** Reads a rule entity. Returns undefined for anything that is not a valid rule of a known version. */
 export function parseRule(e: QueriedEntity): Rule | undefined {
-  const a = e.attributes ?? {}
+  const a = attrsOf(e)
   if (val(a, "type") !== TYPES.rule || Number(val(a, "v")) !== SCHEMA_VERSION) return undefined
   const on = val(a, "on")
   const offset = big(a, "offset")
@@ -265,11 +321,11 @@ export function parseRule(e: QueriedEntity): Rule | undefined {
   if (!ACTION_NAMES.includes(action)) return undefined
   const p = payloadJson(e)
   return {
-    key: e.key!,
-    creator: e.creator!,
-    owner: e.owner!,
-    createdAt: e.createdAt ?? 0n,
-    expiresAt: e.expiresAt ?? 0n,
+    key: (e.$key ?? e.key)!,
+    creator: (e.$creator ?? e.creator)!,
+    owner: (e.$owner ?? e.owner)!,
+    createdAt: e.$createdAt ?? e.createdAt ?? 0n,
+    expiresAt: e.$expiresAt ?? e.expiresAt ?? 0n,
     v: SCHEMA_VERSION,
     trigger,
     action,
@@ -281,6 +337,7 @@ export function parseRule(e: QueriedEntity): Rule | undefined {
     chat: p.chat,
     url: p.url,
     extendDays: p.extendDays,
+    ...(p.extendMode === "additive" || p.extendMode === "fromNow" ? { extendMode: p.extendMode } : {}),
     retries: Number.isInteger(p.retries) ? p.retries : 3,
   }
 }
@@ -289,31 +346,32 @@ export function parseRule(e: QueriedEntity): Rule | undefined {
 
 export type Claim = { key: Hex; rule: Hex; worker: Hex; deadline: bigint; createdAt: bigint; expiresAt: bigint }
 
-export function claimToCreate(rule: Hex, worker: Hex, deadline: bigint): CreateEntityParameters {
+export function claimToCreate(rule: Hex, worker: Hex, deadline: bigint): CreateEntityParameters<typeof ClaimSchema> {
+  const values = {
+    type: str(TYPES.claim),
+    v: i32(SCHEMA_VERSION),
+    rule: str(rule.toLowerCase()),
+    worker: str(worker.toLowerCase()),
+    deadline: u64(deadline),
+  }
+  checkAttributes(values)
   return {
-    payload: new Uint8Array(),
-    contentType: "application/octet-stream",
-    attributes: {
-      type: str(TYPES.claim),
-      v: i32(SCHEMA_VERSION),
-      rule: str(rule.toLowerCase()),
-      worker: str(worker.toLowerCase()),
-      deadline: u64(deadline),
-    },
-    expires: ExpirationTime.fromSeconds(LIFETIMES.claimSeconds),
+    schema: ClaimSchema,
+    values,
+    expiration: ExpirationTime.fromSeconds(LIFETIMES.claimSeconds),
   }
 }
 
 export function parseClaim(e: QueriedEntity): Claim | undefined {
-  const a = e.attributes ?? {}
+  const a = attrsOf(e)
   if (val(a, "type") !== TYPES.claim) return undefined
   return {
-    key: e.key!,
+    key: (e.$key ?? e.key)!,
     rule: val(a, "rule") as Hex,
     worker: val(a, "worker") as Hex,
     deadline: big(a, "deadline"),
-    createdAt: e.createdAt ?? 0n,
-    expiresAt: e.expiresAt ?? 0n,
+    createdAt: e.$createdAt ?? e.createdAt ?? 0n,
+    expiresAt: e.$expiresAt ?? e.expiresAt ?? 0n,
   }
 }
 
@@ -366,33 +424,35 @@ export type Receipt = Omit<ReceiptInput, "ruleCreator"> & {
   createdAt: bigint
 }
 
-export function receiptToCreate(r: ReceiptInput): CreateEntityParameters {
+export function receiptToCreate(r: ReceiptInput): CreateEntityParameters<typeof ReceiptSchema> {
   if (!RECEIPT_STATUSES.includes(r.status)) throw new SchemaError(`status must be one of ${RECEIPT_STATUSES.join(", ")}`)
+  const values = {
+    type: str(TYPES.receipt),
+    v: i32(SCHEMA_VERSION),
+    rule: str(r.rule.toLowerCase()),
+    rulecreator: str(r.ruleCreator.toLowerCase()),
+    action: str(r.action),
+    status: str(r.status),
+    deadline: u64(r.deadline),
+    firedat: u64(r.firedAt),
+    payload: bytes(enc.encode(JSON.stringify({ result: r.result, reason: r.reason }))),
+  }
+  checkAttributes(values)
   return {
-    payload: enc.encode(JSON.stringify({ result: r.result, reason: r.reason })),
-    contentType: "application/json",
-    attributes: {
-      type: str(TYPES.receipt),
-      v: i32(SCHEMA_VERSION),
-      rule: str(r.rule.toLowerCase()),
-      rulecreator: str(r.ruleCreator.toLowerCase()),
-      action: str(r.action),
-      status: str(r.status),
-      deadline: u64(r.deadline),
-      firedat: u64(r.firedAt),
-    },
-    expires: ExpirationTime.fromDays(LIFETIMES.receiptDays),
+    schema: ReceiptSchema,
+    values,
+    expiration: ExpirationTime.fromDays(LIFETIMES.receiptDays),
   }
 }
 
 export function parseReceipt(e: QueriedEntity): Receipt | undefined {
-  const a = e.attributes ?? {}
+  const a = attrsOf(e)
   if (val(a, "type") !== TYPES.receipt) return undefined
   const p = payloadJson(e)
   return {
-    key: e.key!,
-    worker: e.creator!,
-    createdAt: e.createdAt ?? 0n,
+    key: (e.$key ?? e.key)!,
+    worker: (e.$creator ?? e.creator)!,
+    createdAt: e.$createdAt ?? e.createdAt ?? 0n,
     rule: val(a, "rule") as Hex,
     ruleCreator: val(a, "rulecreator") as Hex,
     action: val(a, "action") as ActionName,
@@ -415,26 +475,33 @@ export type HeartbeatInput = {
   /** The owner's main wallet, and its signature over `operatorMessage(worker)`. */
   operator?: Hex
   operatorSig?: Hex
-  /** The worker's public sealing key, for `sealForWorker`. */
+  /** The worker's public sealing key, for `sealForWorker` / `sealForWorkerV2`. */
   sealKey: Hex
+  /** Optional version of the active sealing key for zero-downtime rotation. */
+  sealKeyVer?: number
 }
 
 export type Heartbeat = HeartbeatInput & { key: Hex; worker: Hex; createdAt: bigint; expiresAt: bigint }
 
 /** The message an operator signs to link their main wallet to a worker. */
+// Keep this signed protocol string stable across the OpenTrigger rebrand so existing proofs verify.
 export const operatorMessage = (worker: Hex) => `I operate Arkiv Triggers worker ${worker.toLowerCase()}`
 
-export function heartbeatToCreate(h: HeartbeatInput): CreateEntityParameters {
+export function heartbeatToCreate(h: HeartbeatInput): CreateEntityParameters<typeof HeartbeatSchema> {
+  const values: Record<string, any> = {
+    ...heartbeatAttributes(h),
+    payload: bytes(enc.encode(JSON.stringify({ operatorSig: h.operatorSig, sealKey: h.sealKey }))),
+  }
+  checkAttributes(values)
   return {
-    payload: enc.encode(JSON.stringify({ operatorSig: h.operatorSig, sealKey: h.sealKey })),
-    contentType: "application/json",
-    attributes: heartbeatAttributes(h),
-    expires: ExpirationTime.fromSeconds(LIFETIMES.heartbeatSeconds),
+    schema: HeartbeatSchema,
+    values: values as CreateEntityParameters<typeof HeartbeatSchema>["values"],
+    expiration: ExpirationTime.fromSeconds(LIFETIMES.heartbeatSeconds),
   }
 }
 
 /** The heartbeat's attributes, also used to patch it as the worker moves forward. */
-export function heartbeatAttributes(h: Pick<HeartbeatInput, "version" | "mode" | "lastBlock" | "actions" | "operator">) {
+export function heartbeatAttributes(h: Pick<HeartbeatInput, "version" | "mode" | "lastBlock" | "actions" | "operator" | "sealKeyVer">) {
   const a: Record<string, any> = {
     type: str(TYPES.heartbeat),
     v: i32(SCHEMA_VERSION),
@@ -444,18 +511,19 @@ export function heartbeatAttributes(h: Pick<HeartbeatInput, "version" | "mode" |
     actions: str(h.actions.join(",")),
   }
   if (h.operator) a.operator = str(h.operator.toLowerCase())
+  if (h.sealKeyVer !== undefined) a.sealkeyver = i32(h.sealKeyVer)
   return a
 }
 
 export function parseHeartbeat(e: QueriedEntity): Heartbeat | undefined {
-  const a = e.attributes ?? {}
+  const a = attrsOf(e)
   if (val(a, "type") !== TYPES.heartbeat) return undefined
   const p = payloadJson(e)
   return {
-    key: e.key!,
-    worker: e.creator!,
-    createdAt: e.createdAt ?? 0n,
-    expiresAt: e.expiresAt ?? 0n,
+    key: (e.$key ?? e.key)!,
+    worker: (e.$creator ?? e.creator)!,
+    createdAt: e.$createdAt ?? e.createdAt ?? 0n,
+    expiresAt: e.$expiresAt ?? e.expiresAt ?? 0n,
     version: String(val(a, "version") ?? ""),
     mode: val(a, "mode") === "own" ? "own" : "any",
     lastBlock: big(a, "lastblock"),
@@ -465,6 +533,7 @@ export function parseHeartbeat(e: QueriedEntity): Heartbeat | undefined {
     operator: val(a, "operator") as Hex | undefined,
     operatorSig: p.operatorSig,
     sealKey: p.sealKey,
+    ...(val(a, "sealkeyver") !== undefined ? { sealKeyVer: Number(val(a, "sealkeyver")) } : {}),
   }
 }
 
@@ -475,8 +544,11 @@ export function fillMessage(message: string, values: { entity?: string; time?: s
   return message.replace(/\{(entity|time|rule)\}/g, (m, k: "entity" | "time" | "rule") => values[k] ?? m)
 }
 
-/** The prefix of a chat ID sealed with `sealForWorker`. */
+/** The prefix of a chat ID sealed with `sealForWorker` (v1, no AAD). */
 export const SEALED_PREFIX = "sealed:v1:"
+
+/** The prefix of a secret sealed with `sealForWorkerV2` (v2, with context-binding AAD). */
+export const SEALED_V2_PREFIX = "sealed:v2:"
 
 // ---- templates ------------------------------------------------------------------------------
 
@@ -506,8 +578,15 @@ export const TEMPLATES: Template[] = [
 
 // ---- helpers --------------------------------------------------------------------------------
 
-/** The fields of a query result the parsers use. */
+/** The fields of a query result the parsers use (supports SDK 1.0.1 `$`-prefixed & legacy shapes). */
 export type QueriedEntity = {
+  $key?: Hex
+  $creator?: Hex
+  $owner?: Hex
+  $createdAt?: bigint
+  $expiresAt?: bigint
+  $attributes?: Record<string, { type?: string; value?: unknown } | undefined>
+  // Legacy v0.8.1 fields kept optional for backwards-compatible mocks/dashboards
   key?: Hex
   creator?: Hex
   owner?: Hex
@@ -517,18 +596,32 @@ export type QueriedEntity = {
   attributes?: Record<string, { type?: string; value?: unknown } | undefined>
 }
 
-function val(a: NonNullable<QueriedEntity["attributes"]>, name: string): unknown {
+function attrsOf(e: QueriedEntity): Record<string, { type?: string; value?: unknown } | undefined> {
+  return e.$attributes ?? e.attributes ?? {}
+}
+
+function val(a: Record<string, { type?: string; value?: unknown } | undefined>, name: string): unknown {
   return a[name]?.value
 }
 
-function big(a: NonNullable<QueriedEntity["attributes"]>, name: string): bigint {
+function big(a: Record<string, { type?: string; value?: unknown } | undefined>, name: string): bigint {
   const v = val(a, name)
   return typeof v === "bigint" ? v : v === undefined ? 0n : BigInt(v as number | string)
 }
 
 function payloadJson(e: QueriedEntity): any {
+  const attrPayload = val(attrsOf(e), "payload")
+  let raw: Uint8Array | undefined
+  if (attrPayload instanceof Uint8Array) raw = attrPayload
+  else if (typeof attrPayload === "string" && attrPayload.startsWith("0x")) {
+    try {
+      raw = hexToBytes(attrPayload as Hex)
+    } catch {
+      raw = undefined
+    }
+  } else raw = e.payload
   try {
-    return e.payload?.length ? JSON.parse(new TextDecoder().decode(e.payload)) : {}
+    return raw?.length ? JSON.parse(new TextDecoder().decode(raw)) : {}
   } catch {
     return {}
   }
@@ -540,8 +633,11 @@ export function checkAttributes(attributes: Record<string, unknown>): void {
   if (names.length > MAX_ATTRIBUTES) throw new SchemaError(`at most ${MAX_ATTRIBUTES} attributes`)
   for (const n of names) {
     if (!/^[a-z][a-z0-9._-]*$/.test(n)) throw new SchemaError(`attribute name "${n}" must be lowercase letters, digits, ".", "_" or "-", starting with a letter`)
-    if (bytes(n) > MAX_NAME_BYTES) throw new SchemaError(`attribute name "${n}" is over ${MAX_NAME_BYTES} bytes`)
-    const v = (attributes[n] as any)?.value
-    if (typeof v === "string" && bytes(v) > MAX_STRING_BYTES) throw new SchemaError(`attribute "${n}" is over ${MAX_STRING_BYTES} bytes`)
+    if (byteLen(n) > MAX_NAME_BYTES) throw new SchemaError(`attribute name "${n}" is over ${MAX_NAME_BYTES} bytes`)
+    const entry = attributes[n] as { type?: string; value?: unknown } | undefined
+    const v = entry?.value
+    if (entry?.type !== "bytes" && typeof v === "string" && byteLen(v) > MAX_STRING_BYTES) {
+      throw new SchemaError(`attribute "${n}" is over ${MAX_STRING_BYTES} bytes`)
+    }
   }
 }

@@ -17,7 +17,7 @@ export const metadata: Metadata = {
     template: "%s · Trigger Scope",
   },
   description:
-    "A read-only, public explorer of the Arkiv Triggers network: workers, live receipts and rule audits, read straight from Arkiv in your browser.",
+    "A read-only, public explorer of the OpenTrigger network: workers, live receipts and rule audits, read straight from Arkiv in your browser.",
 };
 
 export const viewport: Viewport = {
@@ -39,7 +39,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
             {children}
           </main>
           <footer className="shell site-footer muted-small">
-            Trigger Scope · read-only · arkiv-triggers SDK (MIT) · Arkiv Tiramisu testnet, chain 7738577 ·{" "}
+            Trigger Scope · read-only · OpenTrigger SDK (MIT) · Arkiv Tiramisu testnet, chain 7738577 ·{" "}
             <a href="https://github.com/soumyacodes007/arkiv-triggers" target="_blank" rel="noopener noreferrer">
               source
             </a>

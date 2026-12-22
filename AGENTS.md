@@ -19,7 +19,7 @@ Guidance for anyone (human or coding agent) working in this repo.
   chat ID is only ever stored encrypted to a worker's key. Bot tokens and worker keys live in env only.
 - **Rules never contain code.** Workers run only actions from the fixed menu (`telegram`, `webhook`,
   `receipt`, `extend`). `onFire` is for a self-hoster's own worker, never driven by rule content.
-- **Pin `@arkiv-network/sdk@0.8.1`**; `viem` is a peer dependency.
+- **Pin `@arkiv-network/sdk@1.0.1`**; `viem` is a peer dependency.
 - **Attribute names are lowercase** (`fireat`, not `fireAt`): the node rejects uppercase even though the
   SDK accepts it (see friction). Compared numbers are `u64(...)`, never bare numbers (a bare number is
   an `i32`, and a `u64` range over it silently matches nothing).

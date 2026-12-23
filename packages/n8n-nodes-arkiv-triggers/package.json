@@ -1,0 +1,17 @@
+{
+  "name": "n8n-nodes-arkiv-triggers",
+  "version": "0.4.0",
+  "description": "Official n8n Trigger & Action nodes for OpenTrigger (arkiv-triggers): verifies v2 EIP-191 webhooks with replay protection & deduplication, and bridges Arkiv into 400+ SaaS apps.",
+  "license": "MIT",
+  "type": "module",
+  "n8n": {
+    "n8nNodesApiVersion": 1,
+    "nodes": [
+      "dist/OpenTriggerTrigger.node.js",
+      "dist/OpenTriggerAction.node.js"
+    ]
+  },
+  "dependencies": {
+    "arkiv-triggers": "^0.4.0"
+  }
+}

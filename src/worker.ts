@@ -17,9 +17,42 @@ import { type Hex, encodePacked, http, keccak256 } from "viem"
 import { privateKeyToAccount } from "viem/accounts"
 import { RUNNERS, startTelegramLinking } from "./actions/index"
 import type { ActionOutcome } from "./actions/types"
+import { selectFairBatch } from "./coord/fair-queue"
+import { CLOUD_COORDINATOR_SQL, InMemoryCloudSql, PostgresCloudCoordinator, RedisCloudCoordinator } from "./coord/cloud"
+import { LocalSingleCoordinator, OnChainHrwCoordinator, rendezvousRank, shouldClaimAtBlock } from "./coord/onchain-hrw"
 import { fromAccountSigner } from "./crypto/signer"
 import { EndpointCircuitBreaker } from "./delivery/circuit-breaker"
+import { DEFAULT_RETRY_SCHEDULE_SEC, DELIVERY_DLQ_SQL, DeliveryQueue, MemoryDeliveryStore, PostgresDeliveryStore } from "./delivery/dlq"
+import { createTelegramHttpHandler, handleTelegramWebhook, verifyTelegramSecret } from "./delivery/telegram-webhook"
+import { runArchiveCold } from "./engine/archive"
+import { WorkflowEngine } from "./engine/dag"
+import { MonitorEngine } from "./engine/monitor"
+import { WaitpointManager } from "./engine/waitpoints"
 import { followEvents } from "./feed"
+import { PostgresGasTankStore } from "./policy/gas-tank"
+
+export {
+  WorkflowEngine,
+  MonitorEngine,
+  WaitpointManager,
+  OnChainHrwCoordinator,
+  LocalSingleCoordinator,
+  runArchiveCold,
+  // Wave 3 (v0.4) Cloud runtime exports
+  PostgresCloudCoordinator,
+  RedisCloudCoordinator,
+  InMemoryCloudSql,
+  CLOUD_COORDINATOR_SQL,
+  PostgresGasTankStore,
+  DeliveryQueue,
+  MemoryDeliveryStore,
+  PostgresDeliveryStore,
+  DELIVERY_DLQ_SQL,
+  DEFAULT_RETRY_SCHEDULE_SEC,
+  handleTelegramWebhook,
+  createTelegramHttpHandler,
+  verifyTelegramSecret,
+}
 import { EventIngester } from "./ingester/ingester"
 import { SharedBlockClock } from "./network/clock"
 import { type NetworkConfig, type NetworkName, networkToChain, resolveNetwork } from "./network/registry"
@@ -228,6 +261,7 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
     maxSize: 100_000,
     ttlMs: 2 * 3_600_000,
   })
+  let onlineWorkers: Hex[] = [account.address]
 
   const stats: WorkerStats = { rules: 0, fired: 0, failed: 0, skipped: 0, denied: 0, lastBlock: 0n }
   let rulesDirty = true
@@ -284,6 +318,23 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
     const receipts = await all((c) => c.select({ $key: true, $creator: true, $attributes: true }).where(and(rw)), parseReceipt, head)
     for (const r of receipts) markDone(lower(r.rule), r.firedAt)
     receiptScanFrom = head
+
+    // Refresh online peer workers for Rendezvous Hashing (HRW) staggered claim slots.
+    if (mode === "any") {
+      try {
+        const beats = await all(
+          (c) => c.select({ $key: true, $creator: true, $expiresAt: true, $attributes: true }).where(eq("type", str(TYPES.heartbeat))),
+          parseHeartbeat,
+        )
+        const peers = beats
+          .filter((b) => b.mode === "any" && b.expiresAt > head)
+          .map((b) => b.worker)
+        onlineWorkers = peers.length ? [...new Set([account.address, ...peers])] : [account.address]
+      } catch {
+        // Keep previous onlineWorkers list on transient RPC failure.
+      }
+    }
+
     stats.rules = rules.size
     rulesDirty = false
     lastLoad = Date.now()
@@ -339,19 +390,27 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
     return { rule, deadline, skip: false, reason: "target expired", targetExpiresAt: t.expiresAt }
   }
 
-  async function fireBatch(items: Due[], _head: bigint) {
+  async function fireBatch(items: Due[], head: bigint) {
     for (const it of items) inFlight.add(lower(it.rule.key))
     try {
-      // 1. Claim ahead of the deadline; skip rules another worker already holds a live lease on.
+      // 1. Apply Rendezvous Hashing (HRW) staggered claim slots when multiple public workers are online:
+      //    Primary claims at deadline - 8, Backup waits silently until deadline - 3.
       const before = await liveClaims()
       const toClaim: Due[] = []
       const contenders: Due[] = []
       for (const it of items) {
         const k = lower(it.rule.key)
         const w = claimWinner(before.get(k) ?? [])
-        if (!w) toClaim.push(it)
-        else if (lower(w.worker) === me) contenders.push(it)
-        else backoff.set(k, w.expiresAt)
+        if (w) {
+          if (lower(w.worker) === me) contenders.push(it)
+          else backoff.set(k, w.expiresAt)
+          continue
+        }
+        if (mode === "any" && lower(it.rule.worker) === "any" && onlineWorkers.length > 1) {
+          const rank = rendezvousRank(account.address, it.rule.key, it.deadline, onlineWorkers)
+          if (!shouldClaimAtBlock(rank, head, it.deadline)) continue
+        }
+        toClaim.push(it)
       }
       if (toClaim.length) {
         await Promise.all(toClaim.map((r) => writer.submit({ create: claimToCreate(r.rule.key, account.address, r.deadline) }, 2)))
@@ -570,9 +629,8 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
       await Promise.all(targetsOf.slice(i, i + 16).map((t) => targetState(t, false, head)))
     }
 
-    const due: Due[] = []
+    const candidates: Due[] = []
     for (const [, rule] of open) {
-      if (due.length >= MAX_BATCH) break
       let deadline: bigint
       if (rule.trigger.on === "block") deadline = deadlineOf(rule.trigger)
       else {
@@ -580,8 +638,10 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
         if (t.expiresAt === undefined && t.gone) deadline = head
         else deadline = deadlineOf(rule.trigger, t.expiresAt)
       }
-      if (deadline <= head + CLAIM_LEAD_BLOCKS) due.push({ rule, deadline })
+      if (deadline <= head + CLAIM_LEAD_BLOCKS) candidates.push({ rule, deadline })
     }
+    // Weighted Fair Queuing across creators prevents one noisy creator from starving MAX_BATCH.
+    const due = selectFairBatch(candidates, (d) => d.rule.creator, MAX_BATCH)
     if (due.length) void fireBatch(due, head)
     stats.lastBlock = head
   }

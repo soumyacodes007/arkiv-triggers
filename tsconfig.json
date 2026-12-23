@@ -13,6 +13,7 @@
     "strict": true,
     "skipLibCheck": true,
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "isolatedModules": true,
     "verbatimModuleSyntax": false
   },
@@ -21,6 +22,7 @@
     "test",
     "spike",
     "scripts",
+    "packages",
     "tsup.config.ts"
   ]
 }

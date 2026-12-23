@@ -24,6 +24,23 @@ import {
 import { followEvents } from "./feed"
 import { type NetworkConfig, type NetworkName, networkToChain, resolveNetwork } from "./network/registry"
 import { describeError, pageAll, rpcOptions } from "./query"
+import {
+  type MonitorDefinitionV2,
+  type MonitorEntity,
+  MonitorSchema,
+  type RunEntity,
+  TYPES_V2,
+  type WaitpointEntity,
+  type WorkflowDefinitionV2,
+  type WorkflowEntity,
+  WorkflowSchema,
+  monitorToCreate,
+  parseMonitor,
+  parseRun,
+  parseWaitpoint,
+  parseWorkflow,
+  workflowToCreate,
+} from "./schema-v2"
 import { BoundedCache, BoundedSet } from "./storage/lru"
 import { type BlockClock, toBlock as blockAt, toDate as dateAt } from "./time"
 
@@ -308,6 +325,67 @@ export function createTriggers(opts: TriggersOptions = {}) {
     return { block: t.currentBlock, timeMs: Number(t.currentBlockTime) * 1000, blockSeconds: Number(t.blockDuration) || undefined }
   }
 
+  async function createWorkflow(def: WorkflowDefinitionV2, opts2?: { lifetimeDays?: number }): Promise<{ key: Hex; txHash: Hex }> {
+    const p = workflowToCreate({ app: opts.app, ...def }, opts2)
+    const res = await wallet().createEntity(p.schema, p.values, { expiration: p.expiration })
+    return { key: res.entityKey, txHash: res.txHash }
+  }
+
+  async function listWorkflows(filter: { creator?: Hex; app?: string; includePaused?: boolean } = {}): Promise<WorkflowEntity[]> {
+    const where: Expression<any>[] = [eq("type", str(TYPES_V2.workflow))]
+    if (filter.app) where.push(eq("app", str(filter.app)))
+    if (filter.includePaused === false) where.push(eq("paused", 0))
+    const rows = await all((c) => {
+      const q = c.select(FULL).where(and(where))
+      return filter.creator ? q.createdBy(filter.creator) : q
+    }, parseWorkflow)
+    return rows.sort((a, b) => (a.slug < b.slug ? -1 : 1))
+  }
+
+  async function pauseWorkflow(key: Hex, paused = true): Promise<{ txHash: Hex }> {
+    const w = wallet() as any
+    return w.patchEntity(WorkflowSchema, key, { set: { paused: paused ? 1 : 0 } })
+  }
+
+  async function createMonitor(def: MonitorDefinitionV2, opts2?: { lifetimeDays?: number }): Promise<{ key: Hex; txHash: Hex }> {
+    const p = monitorToCreate({ app: opts.app, ...def }, opts2)
+    const res = await wallet().createEntity(p.schema, p.values, { expiration: p.expiration })
+    return { key: res.entityKey, txHash: res.txHash }
+  }
+
+  async function listMonitors(filter: { creator?: Hex; app?: string; includePaused?: boolean } = {}): Promise<MonitorEntity[]> {
+    const where: Expression<any>[] = [eq("type", str(TYPES_V2.monitor))]
+    if (filter.app) where.push(eq("app", str(filter.app)))
+    if (filter.includePaused === false) where.push(eq("paused", 0))
+    const rows = await all((c) => {
+      const q = c.select(FULL).where(and(where))
+      return filter.creator ? q.createdBy(filter.creator) : q
+    }, parseMonitor)
+    return rows.sort((a, b) => (a.slug < b.slug ? -1 : 1))
+  }
+
+  async function pauseMonitor(key: Hex, paused = true): Promise<{ txHash: Hex }> {
+    const w = wallet() as any
+    return w.patchEntity(MonitorSchema, key, { set: { paused: paused ? 1 : 0 } })
+  }
+
+  async function listRuns(filter: { workflow?: Hex; creator?: Hex; status?: string } = {}): Promise<RunEntity[]> {
+    const where: Expression<any>[] = [eq("type", str(TYPES_V2.run))]
+    if (filter.workflow) where.push(eq("workflow", str(filter.workflow.toLowerCase())))
+    if (filter.creator) where.push(eq("rulecreator", str(filter.creator.toLowerCase())))
+    if (filter.status) where.push(eq("status", str(filter.status)))
+    const rows = await all((c) => c.select(FULL).where(and(where)), parseRun)
+    return rows.sort((a, b) => (b.startedAt > a.startedAt ? 1 : b.startedAt < a.startedAt ? -1 : 0))
+  }
+
+  async function listWaitpoints(filter: { workflow?: Hex; runId?: string; status?: string } = {}): Promise<WaitpointEntity[]> {
+    const where: Expression<any>[] = [eq("type", str(TYPES_V2.waitpoint))]
+    if (filter.workflow) where.push(eq("workflow", str(filter.workflow.toLowerCase())))
+    if (filter.runId) where.push(eq("runid", str(filter.runId)))
+    if (filter.status) where.push(eq("status", str(filter.status)))
+    return all((c) => c.select(FULL).where(and(where)), parseWaitpoint)
+  }
+
   return {
     reader,
     createRule,
@@ -317,6 +395,15 @@ export function createTriggers(opts: TriggersOptions = {}) {
     getRule,
     listReceipts,
     listWorkers,
+    // Wave 2 (v0.3) SDK
+    createWorkflow,
+    listWorkflows,
+    pauseWorkflow,
+    createMonitor,
+    listMonitors,
+    pauseMonitor,
+    listRuns,
+    listWaitpoints,
     watch,
     clock,
     /** The block expected at `date`, from the chain's current block and time. */

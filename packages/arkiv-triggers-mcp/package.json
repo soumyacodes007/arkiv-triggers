@@ -1,0 +1,16 @@
+{
+  "name": "arkiv-triggers-mcp",
+  "version": "0.4.0",
+  "description": "MCP server for OpenTrigger: lets autonomous AI agents self-insure Arkiv memory entities, register TTL waitpoints, monitor anomalies, estimate gas, and replay DLQ deliveries.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "arkiv-triggers-mcp": "./dist/bin.js"
+  },
+  "exports": {
+    ".": "./src/server.ts"
+  },
+  "dependencies": {
+    "arkiv-triggers": "^0.4.0"
+  }
+}

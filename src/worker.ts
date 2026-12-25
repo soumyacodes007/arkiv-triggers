@@ -15,8 +15,9 @@ import { ExpirationTime, type Expiry, type Expression, createPublicClient, creat
 import { and, eq, gte } from "@arkiv-network/sdk/query"
 import { type Hex, encodePacked, http, keccak256 } from "viem"
 import { privateKeyToAccount } from "viem/accounts"
-import { RUNNERS, startTelegramLinking } from "./actions/index"
+import { RUNNERS, TelegramRateLimiter, startTelegramLinking } from "./actions/index"
 import type { ActionOutcome } from "./actions/types"
+import { createCloudApiHandler, verifyBearerToken } from "./cloud/api"
 import { selectFairBatch } from "./coord/fair-queue"
 import type { Coordinator } from "./coord/interface"
 import { CLOUD_COORDINATOR_SQL, InMemoryCloudSql, PostgresCloudCoordinator, RedisCloudCoordinator, type RedisLockClient, type SqlExecutor } from "./coord/cloud"
@@ -29,9 +30,9 @@ import { DEFAULT_RETRY_SCHEDULE_SEC, DELIVERY_DLQ_SQL, DeliveryQueue, MemoryDeli
 import { safeHttpPost } from "./delivery/http-client"
 import { createTelegramHttpHandler, handleTelegramWebhook, verifyTelegramSecret } from "./delivery/telegram-webhook"
 import { type ArchiveUploader, runArchiveCold } from "./engine/archive"
-import { type ActionExecResult, WorkflowEngine } from "./engine/dag"
+import { type ActionExecResult, WorkflowEngine, type WorkflowRunState } from "./engine/dag"
 import { MonitorEngine } from "./engine/monitor"
-import { WaitpointManager } from "./engine/waitpoints"
+import { WaitpointManager, type WaitpointState } from "./engine/waitpoints"
 import { followEvents } from "./feed"
 import { PostgresGasTankStore } from "./policy/gas-tank"
 import { type AnchorBatchResult, MerkleAnchorBatcher, createSignedReceipt } from "./receipts/signed"
@@ -69,6 +70,10 @@ export {
   handleTelegramWebhook,
   createTelegramHttpHandler,
   verifyTelegramSecret,
+  TelegramRateLimiter,
+  // Cloud Control-Plane API exports
+  createCloudApiHandler,
+  verifyBearerToken,
   // Wave 4 (v1.0) Cross-chain & KMS runtime exports
   EvmEventListener,
   EvmActionRelayer,
@@ -120,7 +125,7 @@ import { openSqliteStorage } from "./storage/sqlite"
 import type { StorageAdapter } from "./storage/store"
 import { GroupCommitWriter } from "./writer/writer"
 
-export const WORKER_VERSION = "arkiv-triggers/1.0.0-rc.1"
+export const WORKER_VERSION = "arkiv-triggers/0.4.0"
 /** How far back each incremental receipt scan reaches, for receipts written a while after firing (retries). */
 const RECEIPT_SCAN_MARGIN = 300n
 /** Act on a claim only with at least this much lease left at the deadline (36 s: a 30 s action budget plus the receipt). */
@@ -164,6 +169,10 @@ export type WorkerOptions = {
   evmListeners?: readonly EvmEventListener[]
   /** Optional cold archival provider configuration (`archive.cold`). */
   archiveConfig?: ArchiveColdConfig
+  /** Optional durable DeliveryQueue for automatic webhook retry & DLQ capture. */
+  deliveryQueue?: DeliveryQueue
+  /** Optional proactive Telegram Bot API rate limiter. */
+  telegramRateLimiter?: TelegramRateLimiter
   /** The owner's main wallet, and its signature linking it to this worker (for the dashboard). */
   operator?: Hex
   operatorSig?: Hex
@@ -375,6 +384,61 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
   const monitorEngine = new MonitorEngine()
   const waitpointManager = new WaitpointManager()
   const wfCtxLookup = new Map<string, WorkflowEntity>()
+  const recurringLastEpoch = new Map<string, bigint>()
+  const waitingRuns = new BoundedCache<string, { workflow: WorkflowEntity; state: WorkflowRunState; wpState: WaitpointState }>({
+    maxSize: 10_000,
+    ttlMs: 24 * 3_600_000,
+  })
+  const tgLimiter = opts.telegramRateLimiter ?? new TelegramRateLimiter()
+
+  const parseWhereEq = (whereStr: string): Expression<any>[] => {
+    const out: Expression<any>[] = []
+    for (const part of whereStr.split(/\s+AND\s+/i)) {
+      const m = part.trim().match(/^([a-z0-9_]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([0-9]+))$/i)
+      if (!m) continue
+      const field = m[1]!.toLowerCase()
+      if (m[2] !== undefined || m[3] !== undefined) out.push(eq(field, str(m[2] ?? m[3] ?? "")))
+      else if (m[4] !== undefined) out.push(eq(field, u64(BigInt(m[4]))))
+    }
+    return out
+  }
+
+  const v2Coordinator: Coordinator =
+    opts.coordinator ??
+    (mode === "own"
+      ? new LocalSingleCoordinator(account.address)
+      : new OnChainHrwCoordinator({
+          workerAddress: account.address,
+          onlineWorkers: () => onlineWorkers,
+          fetchClaimsFor: async (keys) => {
+            const want = new Set(keys.map(lower))
+            const map = new Map<string, { key: Hex; worker: Hex; createdAt: bigint; expiresAt: bigint }[]>()
+            try {
+              const found = await all(
+                (c) => c.select({ $key: true, $createdAt: true, $expiresAt: true, $attributes: true }).where(eq("type", str(TYPES.claim))),
+                parseClaim,
+              )
+              for (const c of found) {
+                const rk = lower(c.rule)
+                if (!want.has(rk)) continue
+                const list = map.get(rk) ?? []
+                list.push({ key: c.key, worker: c.worker, createdAt: c.createdAt, expiresAt: c.expiresAt })
+                map.set(rk, list)
+              }
+            } catch {
+              // Empty map allows claim attempt on transient read issue.
+            }
+            return map
+          },
+          submitClaim: async (ruleKey, deadline) => writer.submit({ create: claimToCreate(ruleKey, account.address, deadline) }, 2),
+        }))
+
+  const actionToPolicyName = (action: string): ActionName => {
+    if (action === "arkiv.extend") return "extend"
+    if (action === "notify.telegram") return "telegram"
+    if (action === "webhook.http" || action === "notify.slack" || action === "notify.discord" || action === "notify.pagerduty") return "webhook"
+    return "receipt"
+  }
 
   const resolveMaybeSealed = (val: unknown, wf: WorkflowEntity, field: string): string | undefined => {
     if (typeof val !== "string") return undefined
@@ -401,30 +465,41 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
     const wf = wfCtxLookup.get(lower(args.run.workflowKey))
     if (!wf) return { ok: false, error: `workflow ${args.run.workflowKey} not loaded` }
 
+    const policyAction = actionToPolicyName(args.action)
+    const decision = await policy.canExecute({
+      rule: {
+        key: wf.key,
+        creator: wf.creator,
+        owner: wf.owner,
+        createdAt: wf.createdAt,
+        expiresAt: wf.expiresAt,
+        v: 1,
+        trigger: { on: "block", fireAt: args.run.startedAtBlock },
+        action: policyAction,
+        target: args.params.target as Hex | undefined,
+        extendDays:
+          policyAction === "extend"
+            ? typeof args.params.extendDays === "number"
+              ? args.params.extendDays
+              : Number(args.params.extendDays ?? 1)
+            : undefined,
+        worker: wf.worker ?? "any",
+        repeat: "once",
+        retries: 0,
+      } as Rule,
+      creator: wf.creator,
+    })
+    if (!decision.allowed) {
+      stats.denied++
+      metrics.policyDeniedTotal.inc({ code: decision.code, action: policyAction })
+      return { ok: false, error: `policy denied (${decision.code}): ${decision.reason}` }
+    }
+
     switch (args.action) {
       case "arkiv.receipt":
         return { ok: true, output: { recorded: true, message: args.params.message ?? "" } }
 
       case "arkiv.extend": {
-        const decision = await policy.canExecute({
-          rule: {
-            key: wf.key,
-            creator: wf.creator,
-            owner: wf.owner,
-            createdAt: wf.createdAt,
-            expiresAt: wf.expiresAt,
-            v: 1,
-            trigger: { on: "block", fireAt: args.run.startedAtBlock },
-            action: "extend",
-            target: args.params.target as Hex | undefined,
-            extendDays: typeof args.params.extendDays === "number" ? args.params.extendDays : Number(args.params.extendDays ?? 1),
-            worker: wf.worker ?? "any",
-            repeat: "once",
-            retries: 0,
-          } as Rule,
-          creator: wf.creator,
-        })
-        if (!decision.allowed) return { ok: false, error: `policy denied (${decision.code}): ${decision.reason}` }
         const target = args.params.target as Hex | undefined
         const days = Math.min(
           decision.maxExtendDays ?? opts.maxExtendDays ?? 90,
@@ -471,6 +546,20 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
           [WEBHOOK_HEADERS.rule]: wf.key,
           [WEBHOOK_HEADERS.event]: eventId,
         }
+        const enqueueDlq = async (errMsg: string) => {
+          if (!opts.deliveryQueue) return
+          await opts.deliveryQueue
+            .enqueue({
+              eventId,
+              tenantId: wf.creator.toLowerCase(),
+              workflowKey: wf.key,
+              destinationUrl: url!,
+              body,
+              headers,
+            })
+            .catch(() => {})
+          logger.warn(`queued failed webhook for DLQ retry: ${errMsg}`)
+        }
         try {
           if (fetchFn === globalThis.fetch) {
             const res = await safeHttpPost(url, { headers, body, timeoutMs: 10_000, allowLocal: opts.allowLocal })
@@ -479,6 +568,7 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
               return { ok: true, output: { status: res.status } }
             }
             circuitBreaker.recordFailure(endpointKey)
+            await enqueueDlq(`HTTP ${res.status}`)
             return { ok: false, error: `HTTP ${res.status}` }
           }
           const res = await fetchFn(url, { method: "POST", headers, body, signal: AbortSignal.timeout(10_000) })
@@ -488,10 +578,13 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
             return { ok: true, output: { status: res.status } }
           }
           circuitBreaker.recordFailure(endpointKey)
+          await enqueueDlq(`HTTP ${res.status}`)
           return { ok: false, error: `HTTP ${res.status}` }
         } catch (e) {
+          const msg = (e as Error).message.slice(0, 200)
           circuitBreaker.recordFailure(endpointKey)
-          return { ok: false, error: (e as Error).message.slice(0, 200) }
+          await enqueueDlq(msg)
+          return { ok: false, error: msg }
         }
       }
 
@@ -523,6 +616,7 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
           sealKeyProvider: sealProvider,
           wallet: { extendEntity: async (p: any) => writer.submit({ extend: p }, 1) },
           telegramToken: opts.telegramToken,
+          telegramRateLimiter: tgLimiter,
           allowLocal: opts.allowLocal,
           fetch: fetchFn,
         })
@@ -983,6 +1077,7 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
         },
       },
       telegramToken: opts.telegramToken,
+      telegramRateLimiter: tgLimiter,
       allowLocal: opts.allowLocal,
       fetch: fetchFn,
     })
@@ -1117,39 +1212,87 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
       }
     }
 
-    // 2. Dispatch due v2 workflows (`schedule.block` and `entity.expiring`).
-    const wfDue: { wf: WorkflowEntity; deadline: bigint }[] = []
+    // 2. Dispatch due v2 workflows (`schedule.block`, `schedule.recurring`, `entity.expiring`, `collection.expiring`).
+    const wfDue: { wf: WorkflowEntity; deadline: bigint; dedupeKey: string; triggerCtx: Record<string, unknown> }[] = []
     for (const [k, wf] of workflows) {
-      if (isDone(k) || inFlight.has(k)) continue
       if (wf.trigger.kind === "schedule.block") {
+        if (isDone(k) || inFlight.has(k)) continue
         const deadline = BigInt(wf.trigger.fireAt) - BigInt(wf.trigger.offsetBlocks ?? "0")
-        if (deadline <= head) wfDue.push({ wf, deadline })
+        if (deadline <= head) {
+          wfDue.push({ wf, deadline, dedupeKey: k, triggerCtx: { block: head.toString(), deadline: deadline.toString(), trigger: wf.trigger } })
+        }
+      } else if (wf.trigger.kind === "schedule.recurring") {
+        const every = BigInt(Math.max(1, wf.trigger.everyBlocks))
+        const epoch = head / every
+        const prev = recurringLastEpoch.get(k)
+        const dedupeKey = `${k}:rec:${epoch}`
+        if ((prev === undefined || epoch > prev) && !isDone(dedupeKey) && !inFlight.has(dedupeKey)) {
+          recurringLastEpoch.set(k, epoch)
+          wfDue.push({ wf, deadline: head, dedupeKey, triggerCtx: { block: head.toString(), epoch: epoch.toString(), trigger: wf.trigger } })
+        }
       } else if (wf.trigger.kind === "entity.expiring") {
+        if (isDone(k) || inFlight.has(k)) continue
         const t = await targetState(wf.trigger.target, false, head)
         const deadline = t.expiresAt !== undefined ? t.expiresAt - BigInt(wf.trigger.offsetBlocks ?? "0") : t.gone ? head : undefined
-        if (deadline !== undefined && deadline <= head) wfDue.push({ wf, deadline })
+        if (deadline !== undefined && deadline <= head) {
+          wfDue.push({ wf, deadline, dedupeKey: k, triggerCtx: { block: head.toString(), deadline: deadline.toString(), entity: { key: wf.trigger.target, expiresAt: t.expiresAt?.toString() }, trigger: wf.trigger } })
+        }
+      } else if (wf.trigger.kind === "collection.expiring") {
+        const whereExprs = parseWhereEq(wf.trigger.where)
+        if (!whereExprs.length) continue
+        try {
+          const matched = await all(
+            (c) => c.select(FULL).where(and(whereExprs)),
+            (e: any) => ({
+              key: (e.$key ?? e.key) as Hex | undefined,
+              expiresAt: (e.$expiresAt ?? e.expiresAt) as bigint | undefined,
+              creator: (e.$creator ?? e.creator) as Hex | undefined,
+              attributes: e.$attributes ?? e.attributes ?? {},
+            }),
+          )
+          const lead = BigInt(Math.max(0, wf.trigger.leadBlocks))
+          for (const ent of matched) {
+            if (!ent.key || ent.expiresAt === undefined) continue
+            const remaining = ent.expiresAt > head ? ent.expiresAt - head : 0n
+            if (remaining > lead) continue
+            const dedupeKey = `${k}:ent:${lower(ent.key)}:${ent.expiresAt}`
+            if (isDone(dedupeKey) || inFlight.has(dedupeKey)) continue
+            wfDue.push({
+              wf,
+              deadline: ent.expiresAt > lead ? ent.expiresAt - lead : head,
+              dedupeKey,
+              triggerCtx: {
+                block: head.toString(),
+                entity: { key: ent.key, creator: ent.creator, expiresAt: ent.expiresAt.toString(), remainingBlocks: remaining.toString() },
+                trigger: wf.trigger,
+              },
+            })
+          }
+        } catch (e) {
+          logger.warn(`collection.expiring ${wf.slug}: ${describeError(e, 100)}`)
+        }
       }
     }
 
     const wfBatch = selectFairBatch(wfDue, (d) => d.wf.creator, MAX_BATCH)
-    for (const { wf, deadline } of wfBatch) {
-      const k = lower(wf.key)
+    for (const { wf, deadline, dedupeKey, triggerCtx } of wfBatch) {
       let lease: import("./coord/interface").Lease | undefined
-      if (opts.coordinator) {
-        const leases = await opts.coordinator.acquire([{ key: wf.key, creator: wf.creator, deadline }], head)
+      if (opts.enableV2 !== false) {
+        const leases = await v2Coordinator.acquire([{ key: wf.key, creator: wf.creator, deadline }], head)
         if (!leases.length) continue
         lease = leases[0]!
       }
-      inFlight.add(k)
+      inFlight.add(dedupeKey)
       try {
         const run = await workflowEngine.execute(
           wf,
           wf.key,
-          { block: head.toString(), deadline: deadline.toString(), trigger: wf.trigger },
+          triggerCtx,
           { currentBlock: head, shadow: wf.shadow, worker: wf.worker },
         )
         stats.workflowRuns++
         if (run.status === "waiting" && run.waitpoint) {
+          waitingRuns.set(run.runId, { workflow: wf, state: run, wpState: run.waitpoint })
           await writer.submit(
             {
               create: waitpointToCreate({
@@ -1181,15 +1324,15 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
           reason: `workflow ${wf.slug}`,
           receiptMode: wf.receiptMode ?? defaultReceiptMode,
         })
-        markDone(k, head)
+        markDone(dedupeKey, head)
         if (status === "ok" || status === "shadow") stats.fired++
         else stats.failed++
       } catch (e) {
         stats.failed++
         logger.warn(`workflow ${wf.slug}: ${describeError(e, 140)}`)
       } finally {
-        inFlight.delete(k)
-        if (lease && opts.coordinator) await opts.coordinator.release(lease).catch(() => {})
+        inFlight.delete(dedupeKey)
+        if (lease) await v2Coordinator.release(lease).catch(() => {})
       }
     }
 
@@ -1232,7 +1375,56 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
       }
     }
 
-    // 4. Evaluate active on-chain waitpoints.
+    // 4. Evaluate in-memory live waitpoints & resume paused DAG runs on match/timeout.
+    waitingRuns.sweep()
+    for (const [runId, entry] of waitingRuns.entries()) {
+      const resolution = await waitpointManager.evaluate(entry.wpState, {
+        currentBlock: head,
+        getEntity: async (targetKey) => {
+          try {
+            const e = await reader.getEntity(targetKey)
+            const attrs = e.$attributes ?? e.attributes ?? {}
+            const flat: Record<string, unknown> = {}
+            for (const [ak, av] of Object.entries(attrs as Record<string, any>)) {
+              flat[ak] = av?.value ?? av
+            }
+            return { key: e.$key ?? e.key ?? targetKey, entity: flat, ...flat }
+          } catch {
+            return undefined
+          }
+        },
+      })
+      if (resolution.status === "waiting") continue
+      waitingRuns.delete(runId)
+      try {
+        const resumed = await workflowEngine.resume(
+          entry.workflow,
+          entry.state,
+          resolution,
+          head,
+          entry.workflow.worker ?? "any",
+        )
+        stats.workflowRuns++
+        await recordV2Receipt({
+          workflow: entry.workflow.key,
+          ruleCreator: entry.workflow.creator,
+          runId: resumed.runId,
+          stepId: entry.wpState.stepId,
+          action: `wait.${entry.wpState.kind}`,
+          status: resolution.status === "timed_out" ? "timed_out" : resumed.status === "failed" ? "failed" : entry.workflow.shadow ? "shadow" : "ok",
+          source: "event",
+          deadline: entry.wpState.expiresAt,
+          firedAt: head,
+          result: { status: resumed.status, resolution: resolution.status, steps: resumed.history.length },
+          reason: resolution.status === "matched" ? "waitpoint matched & resumed" : "waitpoint timed out & routed",
+          receiptMode: entry.workflow.receiptMode ?? defaultReceiptMode,
+        })
+      } catch (e) {
+        logger.warn(`waitpoint resume ${runId}: ${describeError(e, 120)}`)
+      }
+    }
+
+    // 4b. Mark orphaned on-chain waitpoints whose TTL has elapsed.
     for (const [wk, wp] of waitpoints) {
       if (isDone(wk)) continue
       if (head >= wp.expiresAt) {
@@ -1253,6 +1445,25 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
           receiptMode: defaultReceiptMode,
         })
       }
+    }
+
+    // 4c. Process due DLQ/retry deliveries if DeliveryQueue is enabled.
+    if (opts.deliveryQueue) {
+      await opts.deliveryQueue
+        .processDue(async (rec) => {
+          try {
+            if (fetchFn === globalThis.fetch) {
+              const r = await safeHttpPost(rec.destinationUrl, { headers: rec.headers, body: rec.body, timeoutMs: 10_000, allowLocal: opts.allowLocal })
+              return { ok: r.ok, statusCode: r.status, retryAfterHeader: Array.isArray(r.headers["retry-after"]) ? r.headers["retry-after"][0] : r.headers["retry-after"] }
+            }
+            const r = await fetchFn(rec.destinationUrl, { method: "POST", headers: rec.headers, body: rec.body, signal: AbortSignal.timeout(10_000) })
+            await r.body?.cancel().catch(() => {})
+            return { ok: r.ok, statusCode: r.status, retryAfterHeader: r.headers.get("retry-after") }
+          } catch (e) {
+            return { ok: false, error: (e as Error).message, timedOut: true }
+          }
+        })
+        .catch(() => {})
     }
 
     // 5. Auto-flush hourly Merkle root anchor when ready.

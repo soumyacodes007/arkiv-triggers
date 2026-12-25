@@ -11,6 +11,12 @@
       "dist/OpenTriggerAction.node.js"
     ]
   },
+  "scripts": {
+    "build": "tsup src/OpenTriggerTrigger.node.ts src/OpenTriggerAction.node.ts --format esm --dts --target node22 --clean"
+  },
+  "files": [
+    "dist"
+  ],
   "dependencies": {
     "arkiv-triggers": "^0.4.0"
   }

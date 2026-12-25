@@ -1,6 +1,6 @@
 {
   "name": "arkiv-triggers",
-  "version": "0.1.2",
+  "version": "0.4.0",
   "description": "OpenTrigger. Rules on Arkiv. Actions on time. Database triggers for Arkiv: when an entity expires or a time arrives, open-source workers send a Telegram message, call a webhook or record a receipt, and sign a receipt anyone can check.",
   "license": "MIT",
   "repository": {
@@ -53,14 +53,14 @@
     "@noble/hashes": "2.4.0"
   },
   "peerDependencies": {
-    "viem": "^2.57.4"
+    "viem": "^2.58.15"
   },
   "devDependencies": {
     "@types/node": "26.6.5",
     "tsup": "9.0.0",
     "tsx": "4.23.15",
     "typescript": "5.9.3",
-    "viem": "2.57.4"
+    "viem": "^2.58.15"
   },
   "keywords": [
     "opentrigger",

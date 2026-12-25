@@ -20,5 +20,26 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: npm run soak
       - run: npm run build
+      - name: Verify browser safety of dist/index.js
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import path from "node:path";
+            const seen = new Set();
+            const hits = [];
+            const scan = (f) => {
+              if (seen.has(f)) return;
+              seen.add(f);
+              const s = fs.readFileSync(path.join("dist", f), "utf8");
+              const m = s.match(/from\s*["'\''](node:[^"'\'']+|fs|path|crypto|http|https|dns|net|tls|sqlite)["'\'']/g);
+              if (m) hits.push({ f, m });
+              for (const x of s.matchAll(/from\s*["'\'']\.\/([^"'\'']+)["'\'']/g)) scan(x[1]);
+            };
+            scan("index.js");
+            if (hits.length) { console.error(hits); process.exit(1); }
+            console.log("Browser-safety PASS:", [...seen]);
+          '
+      - run: npm audit --omit=dev --audit-level=high
       - run: npm pack --dry-run

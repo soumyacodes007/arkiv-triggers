@@ -8,8 +8,14 @@
     "arkiv-triggers-mcp": "./dist/bin.js"
   },
   "exports": {
-    ".": "./src/server.ts"
+    ".": "./dist/server.js"
   },
+  "scripts": {
+    "build": "tsup src/server.ts src/bin.ts --format esm --dts --target node22 --clean"
+  },
+  "files": [
+    "dist"
+  ],
   "dependencies": {
     "arkiv-triggers": "^0.4.0"
   }

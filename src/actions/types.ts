@@ -34,6 +34,8 @@ export type ActionContext = {
   /** Optional per-endpoint webhook circuit breaker. */
   circuitBreaker?: EndpointCircuitBreaker
   telegramToken?: string
+  /** Optional proactive Telegram Bot API rate limiter (<= 28/s global, <= 1/s per chat). */
+  telegramRateLimiter?: { acquire(chatId: string): Promise<number> }
   /** Development only: let webhooks reach localhost and private addresses. */
   allowLocal?: boolean
   fetch: typeof fetch

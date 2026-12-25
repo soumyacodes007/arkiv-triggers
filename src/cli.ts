@@ -13,12 +13,15 @@ import { createServer } from "node:http"
 import { ENTITY_EVENTS_ABI, createPublicClient, createWalletClient } from "@arkiv-network/sdk"
 import { type Hex, formatEther, http, isAddress, isHex } from "viem"
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts"
+import { createCloudApiHandler } from "./cloud/api"
 import { diffConfig, validateOpenTriggerConfig } from "./config"
-import { MAX_REPLAY_WINDOW_MS } from "./delivery/dlq"
+import { VaultTransitSigner } from "./crypto/kms"
+import { DeliveryQueue, MAX_REPLAY_WINDOW_MS, MemoryDeliveryStore } from "./delivery/dlq"
 import { createTelegramHttpHandler } from "./delivery/telegram-webhook"
 import { MonitorEngine } from "./engine/monitor"
 import { type NetworkName, networkToChain, resolveNetwork } from "./network/registry"
 import { createLogger } from "./obs/logger"
+import { GasTankLedger, MemoryGasTankStore } from "./policy/gas-tank"
 import { watchProgress } from "./progress"
 import { rpcOptions } from "./query"
 import { monitorToCreate, workflowToCreate } from "./schema-v2"
@@ -110,7 +113,20 @@ async function runGitOps(subcmd: string) {
     if (!Number.isFinite(sinceMs) || !Number.isFinite(untilMs)) return fail("invalid ISO timestamp for --since or --until")
     if (untilMs < sinceMs) return fail("--until must be >= --since")
     if (untilMs - sinceMs > MAX_REPLAY_WINDOW_MS) return fail("replay window cannot exceed 14 days")
-    console.log(JSON.stringify({ ok: true, mode: "validated", since: sinceArg, until: untilArg, workflow: workflow ?? "all", note: "Connect DeliveryQueue / Postgres store to execute cloud replay" }, null, 2))
+    const apiUrl = flagValue("--api-url") ?? env("CLOUD_API_URL")
+    const apiKey = env("CLOUD_API_KEY")
+    if (apiUrl && apiKey) {
+      const res = await fetch(`${apiUrl.replace(/\/$/, "")}/v1/dlq/replay`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify({ since: sinceArg, until: untilArg, workflowKey: workflow }),
+      })
+      const json = await res.json().catch(() => ({}))
+      console.log(JSON.stringify(json, null, 2))
+      if (!res.ok) process.exitCode = 1
+      return
+    }
+    console.log(JSON.stringify({ ok: true, mode: "validated", since: sinceArg, until: untilArg, workflow: workflow ?? "all", note: "Set CLOUD_API_URL + CLOUD_API_KEY (or --api-url) to execute live replay" }, null, 2))
     return
   }
 
@@ -226,8 +242,17 @@ async function runGitOps(subcmd: string) {
 
 async function runWorkerDaemon() {
   const key = env("WORKER_KEY")
-  if (!key) return fail("WORKER_KEY is not set. Run `npx arkiv-triggers new-key` to make one (never use your main wallet).")
-  if (!isHex(key) || key.length !== 66) return fail("WORKER_KEY must be a 0x-prefixed 32-byte hex private key.")
+  const vaultAddr = env("VAULT_ADDR")
+  const vaultToken = env("VAULT_TOKEN")
+  const vaultKeyName = env("VAULT_KEY_NAME")
+  const workerAddrEnv = env("WORKER_ADDRESS")
+  const useVault = !key && !!vaultAddr && !!vaultToken && !!vaultKeyName && !!workerAddrEnv
+
+  if (!key && !useVault) {
+    return fail("Set WORKER_KEY (or VAULT_ADDR + VAULT_TOKEN + VAULT_KEY_NAME + WORKER_ADDRESS for Vault KMS). Run `npx arkiv-triggers new-key` to make one.")
+  }
+  if (key && (!isHex(key) || key.length !== 66)) return fail("WORKER_KEY must be a 0x-prefixed 32-byte hex private key.")
+  if (useVault && !isAddress(workerAddrEnv!)) return fail("WORKER_ADDRESS must be a valid 0x address when using Vault KMS.")
   const mode = env("WORKER_MODE") ?? "any"
   if (mode !== "any" && mode !== "own") return fail(`WORKER_MODE must be "any" or "own", not "${mode}".`)
 
@@ -247,12 +272,23 @@ async function runWorkerDaemon() {
   if (sealRaw && (!isHex(sealRaw) || sealRaw.length !== 66)) {
     return fail("WORKER_SEAL_KEY must be a 0x-prefixed 32-byte hex private key.")
   }
+  if (useVault && !sealRaw) {
+    return fail("WORKER_SEAL_KEY is required when using Vault KMS signer mode.")
+  }
   const sealKeyProvider = sealRaw ? sealKeyProviderFromRaw(sealRaw as Hex) : undefined
+  const vaultSigner = useVault
+    ? VaultTransitSigner({
+        address: workerAddrEnv as Hex,
+        endpoint: vaultAddr!,
+        token: vaultToken!,
+        keyName: vaultKeyName!,
+      })
+    : undefined
 
   const logFormat = env("LOG_FORMAT") === "json" ? "json" : "pretty"
   const logger = createLogger({
     format: logFormat,
-    secrets: [key, sealRaw, env("TG_TOKEN"), accessKey].filter((s): s is string => !!s),
+    secrets: [key, vaultToken, sealRaw, env("TG_TOKEN"), env("CLOUD_API_KEY"), accessKey].filter((s): s is string => !!s),
   })
 
   if (!accessKey) {
@@ -260,7 +296,7 @@ async function runWorkerDaemon() {
   }
 
   const rpcUrl = env("ARKIV_RPC_URL") ?? net.rpcUrls[0]?.url
-  const address = privateKeyToAccount(key as Hex).address
+  const address = vaultSigner ? vaultSigner.address : privateKeyToAccount(key as Hex).address
   const reader = createPublicClient({
     chain,
     transport: http(rpcUrl, rpcOptions(accessKey ? { "X-API-KEY": accessKey } : undefined)),
@@ -291,8 +327,12 @@ async function runWorkerDaemon() {
     STUCK_MS,
   )
 
+  const cloudApiKey = env("CLOUD_API_KEY")
+  const deliveryQueue = cloudApiKey ? new DeliveryQueue(new MemoryDeliveryStore()) : undefined
+  const gasTank = cloudApiKey ? new GasTankLedger(new MemoryGasTankStore()) : undefined
+
   const worker = await startWorker({
-    privateKey: key as Hex,
+    ...(vaultSigner ? { signer: vaultSigner } : { privateKey: key as Hex }),
     mode,
     network: net,
     operator: operator as Hex | undefined,
@@ -303,6 +343,7 @@ async function runWorkerDaemon() {
     maxExtendDays: Number.isFinite(maxExtendDays) && maxExtendDays > 0 ? maxExtendDays : 90,
     receiptMode,
     enableV2,
+    deliveryQueue,
     telegramToken,
     telegramLinking: telegramIngress === "polling" && !useTelegramWebhook,
     logFormat,
@@ -336,10 +377,24 @@ async function runWorkerDaemon() {
   const telegramHandler = useTelegramWebhook
     ? createTelegramHttpHandler({ secretToken: telegramWebhookSecret!, botToken: telegramToken!, log: (m) => logger.info(m) })
     : undefined
+  const cloudApiHandler = cloudApiKey
+    ? createCloudApiHandler({
+        apiKey: cloudApiKey,
+        version: WORKER_VERSION,
+        deliveryQueue,
+        gasTank,
+        getStats: () => worker.stats(),
+        log: (m) => logger.info(m),
+      })
+    : undefined
   const server = port
     ? createServer((req, res) => {
         if (req.url === "/telegram/webhook" && telegramHandler) {
           return telegramHandler(req, res)
+        }
+        if (req.url?.startsWith("/v1/") && cloudApiHandler) {
+          void cloudApiHandler(req, res)
+          return
         }
         if (req.url === "/metrics") {
           res.writeHead(200, { "content-type": "text/plain; version=0.0.4; charset=utf-8" })

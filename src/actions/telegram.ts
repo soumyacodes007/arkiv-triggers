@@ -11,6 +11,54 @@ const TIMEOUT_MS = 10_000
 /** All attempts of one firing together, well inside the claim lease (as for webhooks). */
 const BUDGET_MS = 30_000
 
+/**
+ * Proactive Telegram Bot API rate limiter:
+ * - Enforces <= `globalPerSec` messages/sec globally (default 28, below Telegram's 30/s cap)
+ * - Enforces <= 1 message per `perChatMinMs` per chat ID (default 1,000 ms)
+ */
+export class TelegramRateLimiter {
+  readonly #globalIntervalMs: number
+  readonly #perChatMinMs: number
+  readonly #now: () => number
+  readonly #sleep: (ms: number) => Promise<void>
+  #nextGlobalAt = 0
+  #nextChatAt = new Map<string, number>()
+
+  constructor(opts: {
+    globalPerSec?: number
+    perChatMinMs?: number
+    now?: () => number
+    sleep?: (ms: number) => Promise<void>
+  } = {}) {
+    const rate = Math.max(1, opts.globalPerSec ?? 28)
+    this.#globalIntervalMs = Math.ceil(1000 / rate)
+    this.#perChatMinMs = Math.max(0, opts.perChatMinMs ?? 1_000)
+    this.#now = opts.now ?? Date.now
+    this.#sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)))
+  }
+
+  /** Reserves the next legal send slot for `chatId` and waits if needed. Returns waited milliseconds. */
+  async acquire(chatId: string): Promise<number> {
+    const now = this.#now()
+    const key = String(chatId)
+    const chatReadyAt = this.#nextChatAt.get(key) ?? now
+    const sendAt = Math.max(now, this.#nextGlobalAt, chatReadyAt)
+    const waitMs = Math.max(0, sendAt - now)
+
+    this.#nextGlobalAt = sendAt + this.#globalIntervalMs
+    this.#nextChatAt.set(key, sendAt + this.#perChatMinMs)
+    if (this.#nextChatAt.size > 10_000) {
+      const oldest = this.#nextChatAt.keys().next().value
+      if (oldest !== undefined) this.#nextChatAt.delete(oldest)
+    }
+
+    if (waitMs > 0) await this.#sleep(waitMs)
+    return waitMs
+  }
+}
+
+const defaultLimiter = new TelegramRateLimiter()
+
 async function call(fetchFn: typeof fetch, token: string, method: string, body: unknown, timeoutMs = TIMEOUT_MS) {
   const res = await fetchFn(`${API}/bot${token}/${method}`, {
     method: "POST",
@@ -59,6 +107,7 @@ export const runTelegram: ActionRunner = async (ctx) => {
     const started = Date.now()
     let retryAfterMs: number | undefined
     try {
+      await (ctx.telegramRateLimiter ?? defaultLimiter).acquire(chatId)
       const { status, json } = await call(ctx.fetch, ctx.telegramToken, "sendMessage", { chat_id: chatId, text })
       last = { code: status, latencyMs: Date.now() - started }
       if (json.ok) return { ok: true, result: { ...last, messageId: json.result?.message_id, attempts: attempt } }

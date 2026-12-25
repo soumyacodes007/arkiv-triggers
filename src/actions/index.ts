@@ -14,5 +14,5 @@ export const RUNNERS: Record<ActionName, ActionRunner> = {
 }
 
 export type { ActionContext, ActionOutcome, ActionRunner } from "./types"
-export { startTelegramLinking } from "./telegram"
+export { TelegramRateLimiter, startTelegramLinking } from "./telegram"
 export { assertPublicUrl, webhookBody } from "./webhook"

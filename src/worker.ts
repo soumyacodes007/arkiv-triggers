@@ -18,18 +18,35 @@ import { privateKeyToAccount } from "viem/accounts"
 import { RUNNERS, startTelegramLinking } from "./actions/index"
 import type { ActionOutcome } from "./actions/types"
 import { selectFairBatch } from "./coord/fair-queue"
-import { CLOUD_COORDINATOR_SQL, InMemoryCloudSql, PostgresCloudCoordinator, RedisCloudCoordinator } from "./coord/cloud"
+import type { Coordinator } from "./coord/interface"
+import { CLOUD_COORDINATOR_SQL, InMemoryCloudSql, PostgresCloudCoordinator, RedisCloudCoordinator, type RedisLockClient, type SqlExecutor } from "./coord/cloud"
 import { LocalSingleCoordinator, OnChainHrwCoordinator, rendezvousRank, shouldClaimAtBlock } from "./coord/onchain-hrw"
-import { fromAccountSigner } from "./crypto/signer"
+import { EvmEventListener, type EvmEventRuleConfig, type EvmTriggerEvent } from "./crosschain/evm-listener"
+import { EvmActionRelayer, EvmRelayerError, type EvmAllowlistEntry, type EvmCallRequest, type EvmCallResult } from "./crosschain/evm-relayer"
+import { type SignerProvider, fromAccountSigner, toViemAccount } from "./crypto/signer"
 import { EndpointCircuitBreaker } from "./delivery/circuit-breaker"
 import { DEFAULT_RETRY_SCHEDULE_SEC, DELIVERY_DLQ_SQL, DeliveryQueue, MemoryDeliveryStore, PostgresDeliveryStore } from "./delivery/dlq"
+import { safeHttpPost } from "./delivery/http-client"
 import { createTelegramHttpHandler, handleTelegramWebhook, verifyTelegramSecret } from "./delivery/telegram-webhook"
-import { runArchiveCold } from "./engine/archive"
-import { WorkflowEngine } from "./engine/dag"
+import { type ArchiveUploader, runArchiveCold } from "./engine/archive"
+import { type ActionExecResult, WorkflowEngine } from "./engine/dag"
 import { MonitorEngine } from "./engine/monitor"
 import { WaitpointManager } from "./engine/waitpoints"
 import { followEvents } from "./feed"
 import { PostgresGasTankStore } from "./policy/gas-tank"
+import { type AnchorBatchResult, MerkleAnchorBatcher, createSignedReceipt } from "./receipts/signed"
+import {
+  type MonitorEntity,
+  TYPES_V2,
+  type WaitpointEntity,
+  type WorkflowEntity,
+  parseMonitor,
+  parseWaitpoint,
+  parseWorkflow,
+  receiptV2ToCreate,
+  waitpointToCreate,
+} from "./schema-v2"
+import { WEBHOOK_HEADERS, signWebhook } from "./webhook"
 
 export {
   WorkflowEngine,
@@ -52,6 +69,21 @@ export {
   handleTelegramWebhook,
   createTelegramHttpHandler,
   verifyTelegramSecret,
+  // Wave 4 (v1.0) Cross-chain & KMS runtime exports
+  EvmEventListener,
+  EvmActionRelayer,
+  EvmRelayerError,
+}
+export type {
+  SqlExecutor,
+  RedisLockClient,
+  StorageAdapter,
+  EvmEventRuleConfig,
+  EvmTriggerEvent,
+  EvmAllowlistEntry,
+  EvmCallRequest,
+  EvmCallResult,
+  AnchorBatchResult,
 }
 import { EventIngester } from "./ingester/ingester"
 import { SharedBlockClock } from "./network/clock"
@@ -82,13 +114,13 @@ import {
   parseRule,
   receiptToCreate,
 } from "./schema"
-import { type SealKeyProvider, sealKeyProviderFromWorkerKey } from "./seal"
+import { type SealKeyProvider, openSealedAny, sealKeyProviderFromWorkerKey } from "./seal"
 import { BoundedCache, BoundedSet } from "./storage/lru"
 import { openSqliteStorage } from "./storage/sqlite"
 import type { StorageAdapter } from "./storage/store"
 import { GroupCommitWriter } from "./writer/writer"
 
-export const WORKER_VERSION = "arkiv-triggers/0.2.0"
+export const WORKER_VERSION = "arkiv-triggers/1.0.0-rc.1"
 /** How far back each incremental receipt scan reaches, for receipts written a while after firing (retries). */
 const RECEIPT_SCAN_MARGIN = 300n
 /** Act on a claim only with at least this much lease left at the deadline (36 s: a 30 s action budget plus the receipt). */
@@ -100,13 +132,38 @@ const MAX_BATCH = 50
 
 export type FireInfo = { deadline: bigint; firedAt: bigint; eventId: Hex }
 
+export type ArchiveColdConfig = {
+  provider: "ipfs" | "s3" | "arweave"
+  bucket?: string
+  prefix?: string
+  endpoint?: string
+  authHeader?: string
+  uploader?: ArchiveUploader
+}
+
 export type WorkerOptions = {
-  /** The worker's own wallet key. Never the user's main wallet. */
-  privateKey: Hex
+  /** The worker's own wallet key (optional when `signer` is supplied for KMS/HSM mode). */
+  privateKey?: Hex
+  /** Remote KMS/HSM SignerProvider (AWS KMS, GCP KMS, Vault Transit, Turnkey). Requires `sealKeyProvider`. */
+  signer?: SignerProvider
   /** "any": fire public rules and rules assigned to this worker. "own": only rules assigned to it. */
   mode?: "any" | "own"
-  /** Network preset ("rabdi" | "tiramisu") or full NetworkConfig. */
+  /** Network preset ("mainnet" | "rabdi" | "tiramisu") or full NetworkConfig. */
   network?: NetworkName | NetworkConfig
+  /** Enable v2 `trg.workflow`, `trg.monitor`, and `trg.waitpoint` runtime (default true). */
+  enableV2?: boolean
+  /** Optional HA coordinator (e.g., PostgresCloudCoordinator or RedisCloudCoordinator). */
+  coordinator?: Coordinator
+  /** Default receipt mode for v2 executions ("onchain" | "signed"). */
+  receiptMode?: "onchain" | "signed"
+  /** Optional custom MerkleAnchorBatcher for `receiptMode: "signed"`. */
+  anchorBatcher?: MerkleAnchorBatcher
+  /** Optional allowlisted cross-chain EVM L2 action relayer (`evm.call`). */
+  evmRelayer?: EvmActionRelayer
+  /** Optional cross-chain EVM L2 event listeners (`evm.event`). */
+  evmListeners?: readonly EvmEventListener[]
+  /** Optional cold archival provider configuration (`archive.cold`). */
+  archiveConfig?: ArchiveColdConfig
   /** The owner's main wallet, and its signature linking it to this worker (for the dashboard). */
   operator?: Hex
   operatorSig?: Hex
@@ -150,7 +207,21 @@ export type WorkerOptions = {
   metrics?: MetricsRegistry
 }
 
-export type WorkerStats = { rules: number; fired: number; failed: number; skipped: number; denied: number; lastBlock: bigint; heartbeat?: Hex }
+export type WorkerStats = {
+  rules: number
+  fired: number
+  failed: number
+  skipped: number
+  denied: number
+  lastBlock: bigint
+  heartbeat?: Hex
+  workflows: number
+  monitors: number
+  waitpoints: number
+  workflowRuns: number
+  monitorAlerts: number
+  signedReceipts: number
+}
 
 export type WorkerHandle = {
   address: Hex
@@ -163,6 +234,8 @@ export type WorkerHandle = {
   /** True once startup load + checkpoint init + first heartbeat succeeded. */
   ready: () => boolean
   stats: () => WorkerStats
+  /** Flush buffered signed receipts into an on-chain `trg.anchor` Merkle root transaction. */
+  flushAnchors: (force?: boolean) => Promise<AnchorBatchResult | undefined>
   /** One pass of the loop, for tests. */
   tick: () => Promise<void>
   stop: () => Promise<void>
@@ -172,6 +245,13 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const lower = (h: string) => h.toLowerCase()
 
 export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
+  if (!opts.privateKey && !opts.signer) {
+    throw new Error("startWorker requires either `privateKey` or `signer` (KMS/HSM SignerProvider)")
+  }
+  if (!opts.privateKey && !opts.sealKeyProvider) {
+    throw new Error("`sealKeyProvider` is required when using a remote `signer` without `privateKey`")
+  }
+
   const secretEnvList = [opts.privateKey, opts.telegramToken, opts.accessKey].filter((s): s is string => !!s)
   const logger = createLogger({
     format: opts.logFormat ?? "pretty",
@@ -182,7 +262,7 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
 
   const baseNet = resolveNetwork(opts.network)
   const rpcUrl = opts.rpcUrl ?? baseNet.rpcUrls[0]?.url
-  const wsUrl = opts.wsUrl ?? baseNet.rpcUrls[0]?.wsUrl
+  const wsUrl = opts.wsUrl !== undefined ? opts.wsUrl : opts.rpcUrl ? undefined : baseNet.rpcUrls[0]?.wsUrl
   const netConfig: NetworkConfig = {
     ...baseNet,
     rpcUrls: opts.rpcUrl
@@ -193,8 +273,9 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
   const metrics = opts.metrics ?? new MetricsRegistry()
 
   const mode = opts.mode ?? "any"
-  const account = privateKeyToAccount(opts.privateKey)
-  const signer = fromAccountSigner(account)
+  const enableV2 = opts.enableV2 !== false
+  const account = opts.signer ? toViemAccount(opts.signer) : privateKeyToAccount(opts.privateKey!)
+  const signer = opts.signer ?? fromAccountSigner(account)
   const me = lower(account.address)
   const headers = opts.accessKey ? { "X-API-KEY": opts.accessKey } : undefined
 
@@ -232,7 +313,9 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
     onLog: log,
   })
   const clock = new SharedBlockClock(reader, { blockTimeMs: netConfig.blockTimeMs })
-  const sealProvider = opts.sealKeyProvider ?? sealKeyProviderFromWorkerKey(opts.privateKey)
+  const sealProvider = opts.sealKeyProvider ?? sealKeyProviderFromWorkerKey(opts.privateKey!)
+  const defaultReceiptMode = opts.receiptMode ?? "onchain"
+  const anchorBatcher = opts.anchorBatcher ?? (defaultReceiptMode === "signed" ? new MerkleAnchorBatcher(account.address) : undefined)
   const policy: PolicyEngine =
     opts.policy ??
     new LocalPolicyEngine({
@@ -254,6 +337,9 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
 
   // Bounded LRU/TTL caches (prevents unbounded RSS growth over weeks of uptime).
   const rules = new Map<string, Rule>()
+  const workflows = new Map<string, WorkflowEntity>()
+  const monitors = new Map<string, MonitorEntity>()
+  const waitpoints = new Map<string, WaitpointEntity>()
   const doneCache = new BoundedSet<string>({ maxSize: 50_000, ttlMs: 24 * 3_600_000 })
   const inFlight = new Set<string>()
   const backoff = new BoundedCache<string, bigint>({ maxSize: 20_000, ttlMs: 3_600_000 })
@@ -263,7 +349,20 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
   })
   let onlineWorkers: Hex[] = [account.address]
 
-  const stats: WorkerStats = { rules: 0, fired: 0, failed: 0, skipped: 0, denied: 0, lastBlock: 0n }
+  const stats: WorkerStats = {
+    rules: 0,
+    fired: 0,
+    failed: 0,
+    skipped: 0,
+    denied: 0,
+    lastBlock: 0n,
+    workflows: 0,
+    monitors: 0,
+    waitpoints: 0,
+    workflowRuns: 0,
+    monitorAlerts: 0,
+    signedReceipts: 0,
+  }
   let rulesDirty = true
   let lastLoad = 0
   const reloadMs = opts.reloadMs ?? 30_000
@@ -273,13 +372,283 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
   let receiptScanFrom: bigint | undefined
   const abortController = new AbortController()
 
+  const monitorEngine = new MonitorEngine()
+  const waitpointManager = new WaitpointManager()
+  const wfCtxLookup = new Map<string, WorkflowEntity>()
+
+  const resolveMaybeSealed = (val: unknown, wf: WorkflowEntity, field: string): string | undefined => {
+    if (typeof val !== "string") return undefined
+    if (val.startsWith("sealed:v1:") || val.startsWith("sealed:v2:")) {
+      return openSealedAny(val, sealProvider, {
+        creator: wf.creator,
+        worker: account.address,
+        field,
+        app: wf.app,
+      })
+    }
+    return val
+  }
+
+  const executeV2Action = async (args: {
+    stepId: string
+    action: string
+    destination?: string
+    params: Record<string, unknown>
+    ctx: Record<string, unknown>
+    run: { runId: string; workflowKey: Hex; startedAtBlock: bigint }
+    depth: number
+  }): Promise<ActionExecResult> => {
+    const wf = wfCtxLookup.get(lower(args.run.workflowKey))
+    if (!wf) return { ok: false, error: `workflow ${args.run.workflowKey} not loaded` }
+
+    switch (args.action) {
+      case "arkiv.receipt":
+        return { ok: true, output: { recorded: true, message: args.params.message ?? "" } }
+
+      case "arkiv.extend": {
+        const decision = await policy.canExecute({
+          rule: {
+            key: wf.key,
+            creator: wf.creator,
+            owner: wf.owner,
+            createdAt: wf.createdAt,
+            expiresAt: wf.expiresAt,
+            v: 1,
+            trigger: { on: "block", fireAt: args.run.startedAtBlock },
+            action: "extend",
+            target: args.params.target as Hex | undefined,
+            extendDays: typeof args.params.extendDays === "number" ? args.params.extendDays : Number(args.params.extendDays ?? 1),
+            worker: wf.worker ?? "any",
+            repeat: "once",
+            retries: 0,
+          } as Rule,
+          creator: wf.creator,
+        })
+        if (!decision.allowed) return { ok: false, error: `policy denied (${decision.code}): ${decision.reason}` }
+        const target = args.params.target as Hex | undefined
+        const days = Math.min(
+          decision.maxExtendDays ?? opts.maxExtendDays ?? 90,
+          Math.max(1, Number(args.params.extendDays ?? 1)),
+        )
+        if (!target) return { ok: false, error: "arkiv.extend requires params.target" }
+        await writer.submit({ extend: { entityKey: target, expiration: ExpirationTime.fromDays(days) } }, 1)
+        return { ok: true, output: { target, extendDays: days } }
+      }
+
+      case "webhook.http":
+      case "notify.slack":
+      case "notify.discord":
+      case "notify.pagerduty": {
+        let url: string | undefined
+        try {
+          url = resolveMaybeSealed(args.params.url ?? args.destination, wf, "url")
+        } catch (e) {
+          return { ok: false, error: `cannot open sealed url: ${(e as Error).message}` }
+        }
+        if (!url) return { ok: false, error: `${args.action} requires params.url` }
+        const endpointKey = new URL(url).origin + new URL(url).pathname
+        if (!circuitBreaker.canAttempt(endpointKey)) {
+          return { ok: false, error: "endpoint circuit breaker is open" }
+        }
+        const eventId = keccak256(encodePacked(["bytes32", "string"], [wf.key, `${args.run.runId}:${args.stepId}`]))
+        const ts = Math.floor(Date.now() / 1000)
+        const body = JSON.stringify({
+          event: eventId,
+          workflow: wf.key,
+          runId: args.run.runId,
+          stepId: args.stepId,
+          action: args.action,
+          message: args.params.message,
+          worker: account.address,
+          firedAt: args.run.startedAtBlock.toString(),
+        })
+        const signature = await signWebhook(eventId, ts, body, [signer])
+        const headers: Record<string, string> = {
+          "content-type": "application/json",
+          [WEBHOOK_HEADERS.signature]: signature,
+          [WEBHOOK_HEADERS.timestamp]: String(ts),
+          [WEBHOOK_HEADERS.worker]: account.address,
+          [WEBHOOK_HEADERS.rule]: wf.key,
+          [WEBHOOK_HEADERS.event]: eventId,
+        }
+        try {
+          if (fetchFn === globalThis.fetch) {
+            const res = await safeHttpPost(url, { headers, body, timeoutMs: 10_000, allowLocal: opts.allowLocal })
+            if (res.ok) {
+              circuitBreaker.recordSuccess(endpointKey)
+              return { ok: true, output: { status: res.status } }
+            }
+            circuitBreaker.recordFailure(endpointKey)
+            return { ok: false, error: `HTTP ${res.status}` }
+          }
+          const res = await fetchFn(url, { method: "POST", headers, body, signal: AbortSignal.timeout(10_000) })
+          await res.body?.cancel().catch(() => {})
+          if (res.ok) {
+            circuitBreaker.recordSuccess(endpointKey)
+            return { ok: true, output: { status: res.status } }
+          }
+          circuitBreaker.recordFailure(endpointKey)
+          return { ok: false, error: `HTTP ${res.status}` }
+        } catch (e) {
+          circuitBreaker.recordFailure(endpointKey)
+          return { ok: false, error: (e as Error).message.slice(0, 200) }
+        }
+      }
+
+      case "notify.telegram": {
+        if (!opts.telegramToken) return { ok: false, error: "this worker has no Telegram bot token" }
+        const outcome = await RUNNERS.telegram({
+          rule: {
+            key: wf.key,
+            creator: wf.creator,
+            owner: wf.owner,
+            createdAt: wf.createdAt,
+            expiresAt: wf.expiresAt,
+            v: 1,
+            app: wf.app,
+            name: wf.name,
+            trigger: { on: "block", fireAt: args.run.startedAtBlock },
+            action: "telegram",
+            chat: typeof args.params.chat === "string" ? args.params.chat : undefined,
+            message: typeof args.params.message === "string" ? args.params.message : wf.name,
+            worker: wf.worker,
+          } as Rule,
+          deadline: args.run.startedAtBlock,
+          firedAt: args.run.startedAtBlock,
+          timeText: await timeText(args.run.startedAtBlock),
+          eventId: keccak256(encodePacked(["bytes32", "string"], [wf.key, `${args.run.runId}:${args.stepId}`])),
+          account,
+          signer,
+          workerKey: opts.privateKey,
+          sealKeyProvider: sealProvider,
+          wallet: { extendEntity: async (p: any) => writer.submit({ extend: p }, 1) },
+          telegramToken: opts.telegramToken,
+          allowLocal: opts.allowLocal,
+          fetch: fetchFn,
+        })
+        return outcome.ok
+          ? { ok: true, output: outcome.result as Record<string, unknown> }
+          : { ok: false, error: outcome.result.error ?? "telegram failed" }
+      }
+
+      case "archive.cold": {
+        if (!opts.archiveConfig) return { ok: false, error: "no archiveConfig configured on worker" }
+        const target = (args.params.target as Hex | undefined) ?? wf.key
+        const entity = (args.ctx.trigger as any)?.entity ?? { key: target }
+        const archived = await runArchiveCold({
+          entityKey: target,
+          entity,
+          block: args.run.startedAtBlock,
+          ...opts.archiveConfig,
+          fetchFn,
+        })
+        return { ok: true, output: archived as unknown as Record<string, unknown> }
+      }
+
+      case "evm.call": {
+        if (!opts.evmRelayer) return { ok: false, error: "no evmRelayer configured on worker" }
+        const res = await opts.evmRelayer.execute({
+          chainId: Number(args.params.chainId),
+          to: args.params.to as Hex,
+          data: args.params.data as Hex,
+          valueWei: args.params.valueWei !== undefined ? BigInt(String(args.params.valueWei)) : undefined,
+          gasLimit: args.params.gasLimit !== undefined ? BigInt(String(args.params.gasLimit)) : undefined,
+          dryRun: !!wf.shadow || !!args.params.dryRun,
+        })
+        return res.ok
+          ? { ok: true, output: { mode: res.mode, txHash: res.txHash, safeTxHash: res.safeTxHash, simulated: res.simulated } }
+          : { ok: false, error: res.error ?? "evm.call failed" }
+      }
+
+      default:
+        return { ok: false, error: `unsupported v2 action "${args.action}"` }
+    }
+  }
+
+  const workflowEngine = new WorkflowEngine({
+    executeAction: executeV2Action,
+    waitpoints: waitpointManager,
+    blockTimeMs: netConfig.blockTimeMs,
+  })
+
+  async function recordV2Receipt(input: {
+    workflow: Hex
+    ruleCreator: Hex
+    runId: string
+    stepId: string
+    action: string
+    status: "ok" | "failed" | "skipped" | "shadow" | "timed_out" | "compensated"
+    source: "event" | "poll" | "recovery" | "manual"
+    deadline: bigint
+    firedAt: bigint
+    result: Record<string, unknown>
+    reason: string
+    receiptMode: "onchain" | "signed"
+  }) {
+    if (input.receiptMode === "signed" && anchorBatcher) {
+      const signed = await createSignedReceipt(
+        {
+          workflow: input.workflow,
+          ruleCreator: input.ruleCreator,
+          runId: input.runId,
+          stepId: input.stepId,
+          action: input.action,
+          status: input.status,
+          deadline: input.deadline.toString(),
+          firedAt: input.firedAt.toString(),
+          worker: account.address,
+          reason: input.reason,
+          result: input.result,
+        },
+        signer,
+      )
+      anchorBatcher.add(signed)
+      stats.signedReceipts++
+      return
+    }
+    await writer.submit(
+      {
+        create: receiptV2ToCreate({
+          workflow: input.workflow,
+          ruleCreator: input.ruleCreator,
+          runId: input.runId,
+          stepId: input.stepId,
+          action: input.action,
+          status: input.status,
+          source: input.source,
+          deadline: input.deadline,
+          firedAt: input.firedAt,
+          result: input.result,
+          reason: input.reason,
+        }),
+      },
+      0,
+    )
+  }
+
+  async function flushAnchors(force = true): Promise<AnchorBatchResult | undefined> {
+    if (!anchorBatcher) return undefined
+    const batch = anchorBatcher.flush(force)
+    if (!batch) return undefined
+    await writer.submit({ create: batch.createParams }, 2)
+    return batch
+  }
+
   const ingester = new EventIngester({
     reader,
     network: netConfig,
     storage,
-    onDeleted: (entityKey) => {
+    onDeleted: (entityKey, blk) => {
       rulesDirty = true
       targets.delete(lower(entityKey))
+      if (enableV2) {
+        monitorEngine.recordEvent({
+          event: "EntityDeleted",
+          block: blk ?? clock.head,
+          entityKey,
+          data: { entityKey },
+        })
+      }
     },
     onError: (err) => logger.warn(`event ingester: ${describeError(err, 120)}`),
   })
@@ -293,11 +662,16 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
     storage.markDone(ruleKeyLower, firedAt)
   }
 
-  /** Rules this worker may fire, by its mode and the rule's `worker` field. */
-  function mayFire(rule: Rule): boolean {
-    const assigned = lower(rule.worker)
+  /** Rules/workflows this worker may fire, by its mode and assigned `worker` field. */
+  function mayFireWorker(assignedRaw: string): boolean {
+    const assigned = lower(assignedRaw)
     if (assigned !== "any" && assigned !== me) return false
     if (mode === "own" && assigned !== me) return false
+    return true
+  }
+
+  function mayFire(rule: Rule): boolean {
+    if (!mayFireWorker(rule.worker)) return false
     if (rule.action === "telegram" && !opts.telegramToken) return false
     return true
   }
@@ -333,6 +707,50 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
       } catch {
         // Keep previous onlineWorkers list on transient RPC failure.
       }
+    }
+
+    if (enableV2) {
+      try {
+        const wfWhere: Expression<any>[] = [eq("type", str(TYPES_V2.workflow))]
+        if (opts.app) wfWhere.push(eq("app", str(opts.app)))
+        const foundWfs = await all((c) => c.select(FULL).where(and(wfWhere)), parseWorkflow)
+        workflows.clear()
+        wfCtxLookup.clear()
+        for (const w of foundWfs) {
+          if (!w.paused && mayFireWorker(w.worker ?? "any")) {
+            workflows.set(lower(w.key), w)
+            wfCtxLookup.set(lower(w.key), w)
+          }
+        }
+      } catch (e) {
+        logger.warn(`v2 workflow load skipped: ${describeError(e, 100)}`)
+      }
+
+      try {
+        const monWhere: Expression<any>[] = [eq("type", str(TYPES_V2.monitor))]
+        if (opts.app) monWhere.push(eq("app", str(opts.app)))
+        const foundMons = await all((c) => c.select(FULL).where(and(monWhere)), parseMonitor)
+        monitors.clear()
+        for (const m of foundMons) {
+          if (!m.paused && mayFireWorker(m.worker ?? "any")) monitors.set(lower(m.key), m)
+        }
+      } catch (e) {
+        logger.warn(`v2 monitor load skipped: ${describeError(e, 100)}`)
+      }
+
+      try {
+        const foundWps = await all((c) => c.select(FULL).where(eq("type", str(TYPES_V2.waitpoint))), parseWaitpoint)
+        waitpoints.clear()
+        for (const wp of foundWps) {
+          if (wp.status === "waiting" && mayFireWorker(wp.worker)) waitpoints.set(lower(wp.key), wp)
+        }
+      } catch (e) {
+        logger.warn(`v2 waitpoint load skipped: ${describeError(e, 100)}`)
+      }
+
+      stats.workflows = workflows.size
+      stats.monitors = monitors.size
+      stats.waitpoints = waitpoints.size
     }
 
     stats.rules = rules.size
@@ -643,7 +1061,204 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
     // Weighted Fair Queuing across creators prevents one noisy creator from starving MAX_BATCH.
     const due = selectFairBatch(candidates, (d) => d.rule.creator, MAX_BATCH)
     if (due.length) void fireBatch(due, head)
+
+    if (enableV2) {
+      await runV2Pass(head)
+    }
     stats.lastBlock = head
+  }
+
+  async function runV2Pass(head: bigint) {
+    // 1. Poll optional cross-chain EVM L2 event listeners.
+    if (opts.evmListeners?.length) {
+      for (const listener of opts.evmListeners) {
+        try {
+          const evs = await listener.pollOnce()
+          for (const ev of evs) {
+            monitorEngine.recordEvent({
+              event: ev.eventName ?? "EvmLog",
+              block: head,
+              data: { ...ev.args, chainId: ev.chainId, address: ev.address, txHash: ev.transactionHash },
+            })
+            for (const [, wf] of workflows) {
+              if (wf.trigger.kind !== "evm.event") continue
+              if (wf.trigger.chainId !== ev.chainId) continue
+              if (wf.trigger.contract.toLowerCase() !== ev.address.toLowerCase()) continue
+              const dedupeKey = `${lower(wf.key)}:evm:${ev.transactionHash.toLowerCase()}:${ev.logIndex}`
+              if (isDone(dedupeKey) || inFlight.has(dedupeKey)) continue
+              inFlight.add(dedupeKey)
+              try {
+                const run = await workflowEngine.execute(wf, wf.key, { evm: ev }, { currentBlock: head, shadow: wf.shadow, worker: wf.worker })
+                stats.workflowRuns++
+                const receiptStatus = wf.shadow ? "shadow" : run.status === "failed" ? "failed" : run.status === "waiting" ? "skipped" : "ok"
+                await recordV2Receipt({
+                  workflow: wf.key,
+                  ruleCreator: wf.creator,
+                  runId: run.runId,
+                  stepId: run.currentStepId ?? wf.entryStepId,
+                  action: "workflow",
+                  status: receiptStatus,
+                  source: "event",
+                  deadline: head,
+                  firedAt: head,
+                  result: { steps: run.history.length, status: run.status },
+                  reason: `evm.event ${ev.eventName ?? ev.chainSlug}`,
+                  receiptMode: wf.receiptMode ?? defaultReceiptMode,
+                })
+                markDone(dedupeKey, head)
+              } finally {
+                inFlight.delete(dedupeKey)
+              }
+            }
+          }
+        } catch (e) {
+          logger.warn(`evm listener ${listener.chain.slug}: ${describeError(e, 120)}`)
+        }
+      }
+    }
+
+    // 2. Dispatch due v2 workflows (`schedule.block` and `entity.expiring`).
+    const wfDue: { wf: WorkflowEntity; deadline: bigint }[] = []
+    for (const [k, wf] of workflows) {
+      if (isDone(k) || inFlight.has(k)) continue
+      if (wf.trigger.kind === "schedule.block") {
+        const deadline = BigInt(wf.trigger.fireAt) - BigInt(wf.trigger.offsetBlocks ?? "0")
+        if (deadline <= head) wfDue.push({ wf, deadline })
+      } else if (wf.trigger.kind === "entity.expiring") {
+        const t = await targetState(wf.trigger.target, false, head)
+        const deadline = t.expiresAt !== undefined ? t.expiresAt - BigInt(wf.trigger.offsetBlocks ?? "0") : t.gone ? head : undefined
+        if (deadline !== undefined && deadline <= head) wfDue.push({ wf, deadline })
+      }
+    }
+
+    const wfBatch = selectFairBatch(wfDue, (d) => d.wf.creator, MAX_BATCH)
+    for (const { wf, deadline } of wfBatch) {
+      const k = lower(wf.key)
+      let lease: import("./coord/interface").Lease | undefined
+      if (opts.coordinator) {
+        const leases = await opts.coordinator.acquire([{ key: wf.key, creator: wf.creator, deadline }], head)
+        if (!leases.length) continue
+        lease = leases[0]!
+      }
+      inFlight.add(k)
+      try {
+        const run = await workflowEngine.execute(
+          wf,
+          wf.key,
+          { block: head.toString(), deadline: deadline.toString(), trigger: wf.trigger },
+          { currentBlock: head, shadow: wf.shadow, worker: wf.worker },
+        )
+        stats.workflowRuns++
+        if (run.status === "waiting" && run.waitpoint) {
+          await writer.submit(
+            {
+              create: waitpointToCreate({
+                runId: run.runId,
+                workflow: wf.key,
+                stepId: run.waitpoint.stepId,
+                kind: run.waitpoint.kind,
+                target: run.waitpoint.target,
+                worker: wf.worker ?? "any",
+                timeoutBlock: run.waitpoint.expiresAt,
+                data: { onMatch: run.waitpoint.onMatch, onTimeout: run.waitpoint.onTimeout },
+              }),
+            },
+            1,
+          )
+        }
+        const status = wf.shadow ? "shadow" : run.status === "failed" ? "failed" : run.status === "compensated" ? "compensated" : "ok"
+        await recordV2Receipt({
+          workflow: wf.key,
+          ruleCreator: wf.creator,
+          runId: run.runId,
+          stepId: run.currentStepId ?? wf.entryStepId,
+          action: "workflow",
+          status,
+          source: "event",
+          deadline,
+          firedAt: head,
+          result: { status: run.status, steps: run.history.length },
+          reason: `workflow ${wf.slug}`,
+          receiptMode: wf.receiptMode ?? defaultReceiptMode,
+        })
+        markDone(k, head)
+        if (status === "ok" || status === "shadow") stats.fired++
+        else stats.failed++
+      } catch (e) {
+        stats.failed++
+        logger.warn(`workflow ${wf.slug}: ${describeError(e, 140)}`)
+      } finally {
+        inFlight.delete(k)
+        if (lease && opts.coordinator) await opts.coordinator.release(lease).catch(() => {})
+      }
+    }
+
+    // 3. Evaluate active v2 monitors (`monitor.anomaly`, `monitor.heartbeat`, `monitor.wallet`).
+    for (const [, m] of monitors) {
+      let hits: ReturnType<MonitorEngine["evaluateWallet"]> = []
+      if (m.watch.kind === "monitor.anomaly") {
+        const h = monitorEngine.evaluateAnomaly(m, head)
+        if (h) hits = [h]
+      } else if (m.watch.kind === "monitor.heartbeat") {
+        const h = monitorEngine.evaluateHeartbeat(m, head)
+        if (h) hits = [h]
+      } else if (m.watch.kind === "monitor.wallet") {
+        try {
+          const balances: Record<string, bigint> = {}
+          for (const addr of m.watch.addresses) {
+            balances[addr.toLowerCase()] = await reader.getBalance({ address: addr })
+          }
+          hits = monitorEngine.evaluateWallet(m, balances, head)
+        } catch (e) {
+          logger.warn(`monitor.wallet ${m.slug}: ${describeError(e, 100)}`)
+        }
+      }
+      for (const hit of hits) {
+        stats.monitorAlerts++
+        await recordV2Receipt({
+          workflow: m.key,
+          ruleCreator: m.creator,
+          runId: `mon-${m.slug}-${head}`,
+          stepId: "monitor",
+          action: m.watch.kind,
+          status: m.shadow ? "shadow" : "ok",
+          source: "poll",
+          deadline: head,
+          firedAt: head,
+          result: { severity: hit.severity, summary: hit.summary, ...hit.data },
+          reason: hit.summary,
+          receiptMode: defaultReceiptMode,
+        })
+      }
+    }
+
+    // 4. Evaluate active on-chain waitpoints.
+    for (const [wk, wp] of waitpoints) {
+      if (isDone(wk)) continue
+      if (head >= wp.expiresAt) {
+        waitpoints.delete(wk)
+        markDone(wk, head)
+        await recordV2Receipt({
+          workflow: wp.workflow,
+          ruleCreator: wp.creator,
+          runId: wp.runId,
+          stepId: wp.stepId,
+          action: `wait.${wp.kind}`,
+          status: "timed_out",
+          source: "poll",
+          deadline: wp.expiresAt,
+          firedAt: head,
+          result: { waitpoint: wp.key },
+          reason: "waitpoint TTL expired",
+          receiptMode: defaultReceiptMode,
+        })
+      }
+    }
+
+    // 5. Auto-flush hourly Merkle root anchor when ready.
+    if (anchorBatcher?.shouldFlush()) {
+      await flushAnchors(true).catch((e) => logger.warn(`anchor flush: ${describeError(e, 120)}`))
+    }
   }
 
   // ---- heartbeat ------------------------------------------------------------------------------
@@ -746,6 +1361,7 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
     metrics,
     ready: () => isReady && !stopped,
     stats: () => ({ ...stats }),
+    flushAnchors,
     tick,
     stop: async () => {
       stopped = true
@@ -758,6 +1374,9 @@ export async function startWorker(opts: WorkerOptions): Promise<WorkerHandle> {
       stopLinking?.()
       ingester.recovery.resetInFlight()
       while (inFlight.size) await sleep(200)
+      if (anchorBatcher?.pendingCount) {
+        await flushAnchors(true).catch(() => {})
+      }
       await writer.flush()
       if (!opts.storage) storage.close()
     },

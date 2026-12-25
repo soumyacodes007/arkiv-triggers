@@ -271,6 +271,9 @@ async function runWorkerDaemon() {
   const minGlmAlert = Number(env("MIN_GLM_ALERT") ?? "0.5")
   const allowPublicExtend = env("ALLOW_PUBLIC_EXTEND") === "true"
   const maxExtendDays = env("MAX_EXTEND_DAYS") ? Number(env("MAX_EXTEND_DAYS")) : 90
+  const receiptModeRaw = env("RECEIPT_MODE")
+  const receiptMode = receiptModeRaw === "signed" ? "signed" : "onchain"
+  const enableV2 = env("ENABLE_V2") !== "false"
   const telegramToken = env("TG_TOKEN")
   const telegramWebhookSecret = env("TELEGRAM_WEBHOOK_SECRET")
   const telegramIngress = env("TELEGRAM_INGRESS") ?? "polling"
@@ -298,6 +301,8 @@ async function runWorkerDaemon() {
     dbPath: env("WORKER_DB_PATH") ?? "./opentrigger-worker.sqlite",
     allowPublicExtend,
     maxExtendDays: Number.isFinite(maxExtendDays) && maxExtendDays > 0 ? maxExtendDays : 90,
+    receiptMode,
+    enableV2,
     telegramToken,
     telegramLinking: telegramIngress === "polling" && !useTelegramWebhook,
     logFormat,

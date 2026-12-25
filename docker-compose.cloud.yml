@@ -1,0 +1,97 @@
+# OpenTrigger Cloud HA staging / production-equivalent stack.
+# Runs two stateless worker replicas sharing PostgreSQL (leases + Gas Tank + DLQ) and Redis.
+# Telegram ingress uses stateless webhook mode (no getUpdates 409 Conflict across replicas).
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: opentrigger
+      POSTGRES_USER: opentrigger
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-opentrigger_dev}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U opentrigger"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  worker-1:
+    build: .
+    environment:
+      ARKIV_NETWORK: ${ARKIV_NETWORK:-rabdi}
+      ARKIV_ACCESS_KEY: ${ARKIV_ACCESS_KEY:-}
+      WORKER_KEY: ${WORKER_KEY}
+      WORKER_SEAL_KEY: ${WORKER_SEAL_KEY:-}
+      WORKER_MODE: ${WORKER_MODE:-any}
+      WORKER_DB_PATH: /data/worker-1.sqlite
+      RECEIPT_MODE: signed
+      ENABLE_V2: "true"
+      LOG_FORMAT: json
+      PORT: "8080"
+      TELEGRAM_INGRESS: webhook
+      TG_TOKEN: ${TG_TOKEN:-}
+      TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET:-}
+      DATABASE_URL: postgres://opentrigger:${POSTGRES_PASSWORD:-opentrigger_dev}@postgres:5432/opentrigger
+      REDIS_URL: redis://redis:6379
+    ports:
+      - "8081:8080"
+    volumes:
+      - worker1data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker-2:
+    build: .
+    environment:
+      ARKIV_NETWORK: ${ARKIV_NETWORK:-rabdi}
+      ARKIV_ACCESS_KEY: ${ARKIV_ACCESS_KEY:-}
+      WORKER_KEY: ${WORKER_KEY}
+      WORKER_SEAL_KEY: ${WORKER_SEAL_KEY:-}
+      WORKER_MODE: ${WORKER_MODE:-any}
+      WORKER_DB_PATH: /data/worker-2.sqlite
+      RECEIPT_MODE: signed
+      ENABLE_V2: "true"
+      LOG_FORMAT: json
+      PORT: "8080"
+      TELEGRAM_INGRESS: webhook
+      TG_TOKEN: ${TG_TOKEN:-}
+      TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET:-}
+      DATABASE_URL: postgres://opentrigger:${POSTGRES_PASSWORD:-opentrigger_dev}@postgres:5432/opentrigger
+      REDIS_URL: redis://redis:6379
+    ports:
+      - "8082:8080"
+    volumes:
+      - worker2data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:
+  worker1data:
+  worker2data:

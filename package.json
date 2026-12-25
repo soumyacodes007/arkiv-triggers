@@ -42,7 +42,8 @@
     "test:live:network": "tsx test/live/network.live.ts",
     "test:live:telegram": "tsx test/live/telegram.live.ts",
     "test:live:deployed": "tsx test/live/deployed.live.ts",
-    "evidence": "tsx scripts/evidence.ts"
+    "evidence": "tsx scripts/evidence.ts",
+    "soak": "tsx scripts/soak.ts"
   },
   "dependencies": {
     "@arkiv-network/sdk": "1.0.1",

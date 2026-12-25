@@ -33,7 +33,10 @@ export const runTelegram: ActionRunner = async (ctx) => {
   if (!rule.chat || !rule.message) return { ok: false, result: { error: "the rule has no sealed chat or message" } }
   let chatId: string
   try {
-    const provider = ctx.sealKeyProvider ?? sealKeyProviderFromWorkerKey(ctx.workerKey)
+    const provider =
+      ctx.sealKeyProvider ??
+      (ctx.workerKey ? sealKeyProviderFromWorkerKey(ctx.workerKey) : undefined)
+    if (!provider) throw new Error("sealKeyProvider or workerKey is required to open sealed chat")
     chatId = openSealedAny(rule.chat, provider, {
       creator: rule.creator,
       worker: ctx.account.address,

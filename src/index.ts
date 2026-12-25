@@ -31,8 +31,36 @@ export type { WebhookBody, VerifyResult, VerifyWebhookOptions } from "./webhook"
 export { toBlock, toDate } from "./time"
 export type { BlockClock } from "./time"
 export { QueryTimeoutError, QUERY_TIMEOUT_MS, PAGE_LIMIT } from "./query"
-export { NETWORKS, ARKIV_EVENTS_ADDRESS, resolveNetwork, networkToChain } from "./network/registry"
-export type { NetworkConfig, NetworkName, WeightedRpcEndpoint, RecoveryPolicy } from "./network/registry"
+export { NETWORKS, ARKIV_EVENTS_ADDRESS, EVM_CHAINS, resolveNetwork, resolveEvmChain, networkToChain } from "./network/registry"
+export type { NetworkConfig, NetworkName, EvmChainName, EvmChainPreset, WeightedRpcEndpoint, RecoveryPolicy } from "./network/registry"
+export { fromAccountSigner, localKeySigner, toViemAccount } from "./crypto/signer"
+export type { SignerProvider } from "./crypto/signer"
+export {
+  KmsSignerError,
+  SECP256K1_N,
+  SECP256K1_HALF_N,
+  parseDerSignature,
+  normalizeLowS,
+  recoverSecp256k1Signature,
+  AwsKmsSigner,
+  GcpKmsSigner,
+  VaultTransitSigner,
+  TurnkeySigner,
+} from "./crypto/kms"
+export type { AwsKmsSignerOptions, GcpKmsSignerOptions, VaultTransitSignerOptions, TurnkeySignerOptions } from "./crypto/kms"
+export { EvmEventListener } from "./crosschain/evm-listener"
+export type { EvmEventRuleConfig, EvmTriggerEvent, EvmLogReader, EvmEventListenerOptions } from "./crosschain/evm-listener"
+export { EvmActionRelayer, EvmRelayerError } from "./crosschain/evm-relayer"
+export type {
+  EvmAllowlistEntry,
+  EvmCallRequest,
+  EvmCallResult,
+  EvmRelayerErrorCode,
+  EvmRelayerReader,
+  EvmRelayerWallet,
+  SafeRelayConfig,
+  EvmActionRelayerOptions,
+} from "./crosschain/evm-relayer"
 export { LocalPolicyEngine } from "./policy/local"
 export type { PolicyEngine, PolicyDecision, PolicyDenyCode } from "./policy/interface"
 export type { LocalPolicyOptions } from "./policy/local"

@@ -127,7 +127,7 @@ export const ReceiptV2Schema: Schema = defineSchema({
 // ---- Core Enums & Primitive AST -------------------------------------------------------------
 
 export type ReceiptMode = "onchain" | "signed"
-export type TriggerSource = "sdk" | "dashboard" | "cli" | "mcp" | "schedule" | "event"
+export type TriggerSource = "sdk" | "dashboard" | "cli" | "mcp" | "schedule" | "event" | "poll" | "recovery" | "manual"
 export type MonitorSeverity = "info" | "warning" | "critical"
 
 export type RunStatus =
@@ -158,6 +158,7 @@ export type TriggerSpec =
   | { kind: "monitor.heartbeat"; where: string; expectedWithinBlocks: number }
   | { kind: "monitor.wallet"; addresses: Hex[]; minBalanceGlm: string; checkEveryBlocks: number }
   | { kind: "webhook.inbound"; route?: string }
+  | { kind: "evm.event"; chainId: number; contract: Hex; event?: string; filter?: ExprNode }
 
 export const ACTION_KINDS_V2 = [
   "arkiv.extend",
@@ -397,6 +398,11 @@ export function validateTriggerSpec(t: TriggerSpec): void {
     case "collection.expiring":
       if (!t.where?.trim()) throw new SchemaError("collection.expiring requires a where filter")
       if (!(t.leadBlocks >= 0)) throw new SchemaError("collection.expiring leadBlocks must be >= 0")
+      if (t.filter) validateExpr(t.filter)
+      break
+    case "evm.event":
+      if (!Number.isInteger(t.chainId) || t.chainId <= 0) throw new SchemaError("evm.event chainId must be a positive integer")
+      if (!HEX40.test(t.contract)) throw new SchemaError("evm.event contract must be a 0x + 40 hex address")
       if (t.filter) validateExpr(t.filter)
       break
     case "schedule.block":

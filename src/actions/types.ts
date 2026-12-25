@@ -15,8 +15,8 @@ export type ActionContext = {
   /** A stable ID for this firing, the same across retries, so receivers can drop duplicates. */
   eventId: Hex
   account: LocalAccount
-  /** The worker's private key, used only to open legacy v1 sealed chat IDs. */
-  workerKey: Hex
+  /** The worker's private key, used only to open legacy v1 sealed chat IDs when no sealKeyProvider is given. */
+  workerKey?: Hex
   /** Optional decoupled sealing key provider (supports KMS signers and v2 AAD sealing). */
   sealKeyProvider?: SealKeyProvider
   /** Optional decoupled EVM signer provider for webhook signing. */
